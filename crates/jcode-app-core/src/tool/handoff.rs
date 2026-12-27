@@ -61,12 +61,6 @@ pub(crate) fn has_outer_owner() -> bool {
     OUTER_OWNER.try_with(|_| ()).is_ok()
 }
 
-pub(crate) fn can_request_handoff() -> bool {
-    OUTER_OWNER
-        .try_with(|owner| owner.handoff.is_some())
-        .unwrap_or(false)
-}
-
 pub(crate) fn request_handoff() -> bool {
     OUTER_OWNER
         .try_with(|owner| {

@@ -589,7 +589,7 @@ impl Agent {
                             let _ = event_tx.send(self.take_recovery_compaction_event());
                             break;
                         }
-                        if let Some(reason) = super::streaming::stream_interruption(&e) {
+                        if let Some(reason) = self.stream_interruption(&e) {
                             let has_partial_output = !text_content.is_empty()
                                 || !tool_calls.is_empty()
                                 || !streaming_tools.is_empty()
@@ -1647,10 +1647,14 @@ impl Agent {
                 let tool_start = Instant::now();
                 let foreground = requires_receipt(self.session_id(), &tc.name);
                 // Spawn independently so eligible Alt+B handoffs keep running.
-                let (handoff, task_owner, tool_handle) = tool_handoff::spawn_owned_tool(
-                    &self.session.id,
+                let tool_handoff::SpawnedTool {
+                    handle: mut tool_handle,
+                    bash_handoff,
+                    handoff,
+                    task_owner,
+                } = tool_handoff::spawn_owned_tool(
                     self.registry.clone(),
-                    tc.name.clone(),
+                    &tc.name,
                     tc.input.clone(),
                     ctx,
                     foreground,
@@ -1664,57 +1668,53 @@ impl Agent {
                 let foreground_budget = tool_handoff::foreground_budget();
                 let allow_background = !foreground && auto_background_allowed(&tc.name, &tc.input);
                 let waiting = !foreground && tool_handoff::is_bg_wait(&tc.name, &tc.input);
-                let allow_reload_handoff =
-                    Registry::resolve_tool_name_for_session(&self.session.id, &tc.name) == "bash";
-                let tool_result;
-                let mut automatic_background = false;
-                let mut prompt_background = false;
-                let mut tool_handle = tokio_util::task::AbortOnDropHandle::new(tool_handle);
+                let mut handoff_reason = String::new();
                 let running_tool_guard = (!foreground).then(|| {
                     crate::running_tool_registry::register(self.session_id(), &tc.id, &tc.name)
                 });
-                tokio::select! {
+                let mut tool_result = tokio::select! {
                     biased;
-                    res = &mut tool_handle => {
-                        tool_result = Some(tool_handoff::joined_tool(res));
-                    }
+                    res = &mut tool_handle => Some(tool_handoff::joined_tool(res)),
                     _ = shutdown_signal.notified(), if foreground => {
                         tool_handle.abort();
-                        tool_result = Some(Err(crate::tool::remote_exec::UnknownToolOutcome::new(
+                        Some(Err(crate::tool::remote_exec::UnknownToolOutcome::new(
                             "Tool wait interrupted before its receipt arrived."
-                        ).into()));
+                        ).into()))
                     }
-                    automatic = async {
-                        tokio::select! {
-                            automatic = wait_for_tool_handoff(&bg_signal, &shutdown_signal, allow_background, foreground_budget) => automatic,
-                            _ = handoff.notified() => true,
-                        }
-                    }, if !foreground => {
-                        automatic_background = automatic;
-                        if self.is_graceful_shutdown() && allow_reload_handoff {
-                            tool_result = match tokio::time::timeout(
-                                Duration::from_millis(750),
-                                &mut tool_handle,
-                            )
-                            .await
-                            {
-                                Ok(res) => Some(tool_handoff::joined_tool(res)),
-                                Err(_) => None,
-                            };
+                    // The call's own request (an explicit shell deadline) can precede the budget.
+                    _ = handoff.notified(), if !foreground => {
+                        handoff_reason = tool_handoff::automatic_handoff_reason(tool_start.elapsed());
+                        None
+                    }
+                    automatic = wait_for_tool_handoff(&bg_signal, &shutdown_signal, allow_background, foreground_budget), if !foreground => {
+                        handoff_reason = if automatic {
+                            tool_handoff::automatic_handoff_reason(foreground_budget)
                         } else {
-                            tool_result = None;
-                        }
+                            "by the user".to_string()
+                        };
+                        None
                     }
                     _ = tool_handoff::user_prompt(self.session_id(), &self.soft_interrupt_queue), if allow_background || waiting => {
                         if allow_background {
-                            prompt_background = true;
-                            tool_result = None;
+                            handoff_reason = tool_handoff::PROMPT_REASON.to_string();
+                            None
                         } else {
-                            tool_result = Some(Ok(tool_handoff::stop_wait(&tool_handle)));
+                            Some(Ok(tool_handoff::stop_wait(&tool_handle)))
                         }
                     }
                 };
                 drop(running_tool_guard);
+
+                if tool_result.is_none()
+                    && let Some(request) = bash_handoff
+                {
+                    if !self.is_graceful_shutdown() {
+                        let _ = request.send(std::mem::take(&mut handoff_reason));
+                        self.background_tool_signal.reset();
+                    }
+                    tool_result =
+                        tool_handoff::join_bash_handoff(&mut tool_handle, &shutdown_signal).await;
+                }
 
                 self.unlock_tools_if_needed(&tc.name);
                 let tool_elapsed = tool_start.elapsed();
@@ -1853,21 +1853,10 @@ impl Agent {
                     )
                     .await;
 
-                    let reason = if prompt_background {
-                        tool_handoff::PROMPT_REASON.to_string()
-                    } else if automatic_background {
-                        tool_handoff::automatic_handoff_reason(if foreground_budget.is_zero() {
-                            tool_elapsed
-                        } else {
-                            foreground_budget.min(tool_elapsed)
-                        })
-                    } else {
-                        "by the user".to_string()
-                    };
                     let bg_msg = format!(
                         "Tool '{}' was moved to background {} (task_id: {}).\n\n{}\n{}",
                         tc.name,
-                        reason,
+                        handoff_reason,
                         bg_info.task_id,
                         crate::tool::background_delivery_notice(wake),
                         crate::tool::BACKGROUND_WAIT_GUIDANCE

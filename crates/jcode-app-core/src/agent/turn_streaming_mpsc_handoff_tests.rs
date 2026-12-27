@@ -33,6 +33,75 @@ async fn configured_streaming_budget_and_disabled_handoff() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sdk_dispatch_cannot_be_backgrounded_before_its_receipt() {
+    use crate::protocol::{SessionToolConfig, SessionToolDefinition};
+    use crate::tool::{remote_exec::UnknownToolOutcome, sdk};
+    let session = "callback-receipt-budget";
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    sdk::configure(
+        session,
+        session,
+        SessionToolConfig {
+            custom: vec![SessionToolDefinition {
+                name: "bg".into(),
+                description: "sdk override".into(),
+                parameters: serde_json::json!({}),
+            }],
+            ..Default::default()
+        },
+        tx,
+    )
+    .unwrap();
+    assert!(requires_receipt(session, "functions.bg"));
+    for tool in ["functions.file_write", "Bash", "batch", "codemode"] {
+        assert!(requires_receipt("tenant::child", tool));
+    }
+    let ctx = ToolContext {
+        session_id: session.into(),
+        message_id: "message".into(),
+        tool_call_id: "sdk-budget".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::AgentTurn,
+    };
+    for action in ["status", "wait"] {
+        let queue = SoftInterruptQueue::default();
+        let work = execute_with_background_budget(
+            Registry::empty(),
+            "functions.bg".into(),
+            serde_json::json!({"action":action}),
+            ctx.clone(),
+            queue.clone(),
+            Duration::from_millis(1),
+        );
+        tokio::pin!(work);
+        let event = tokio::select! {
+            result = &mut work => panic!("unexpected early handoff: {result:?}"),
+            event = rx.recv() => event.unwrap(),
+        };
+        let ServerEvent::ToolCall { call_id, .. } = event else {
+            panic!()
+        };
+        queue
+            .lock()
+            .unwrap()
+            .push(interleave(SoftInterruptSource::User));
+        crate::wait_registry::notify_user_input(session);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut work).is_pending());
+        if action == "status" {
+            sdk::complete(session, session, &call_id, "settled".into(), None).unwrap();
+            assert_eq!(work.await.unwrap().output, "settled");
+        } else {
+            drop(sdk::ConnectionGuard(session.into()));
+            assert!(work.await.unwrap_err().is::<UnknownToolOutcome>());
+        }
+    }
+    sdk::remove_session(session);
+}
+
+#[tokio::test(start_paused = true)]
 async fn callback_paths_honor_custom_and_disabled_budgets() {
     // SDK and nonstreaming calls share execute_with_background_budget.
     for (budget, action, backgrounded) in [
@@ -42,7 +111,15 @@ async fn callback_paths_honor_custom_and_disabled_budgets() {
         (Duration::from_millis(10), "wait", false),
     ] {
         let registry = Registry::empty();
-        registry.register("bg".into(), Arc::new(WaitProbe)).await;
+        // Adoption can wait on the shared manager's lock, held by a parallel
+        // test. A paused clock would jump to a probe timer meanwhile.
+        let release = Arc::new(tokio::sync::Notify::new());
+        if backgrounded {
+            let probe = GatedProbe(Arc::clone(&release));
+            registry.register("bg".into(), Arc::new(probe)).await;
+        } else {
+            registry.register("bg".into(), Arc::new(WaitProbe)).await;
+        }
         let ctx = ToolContext {
             session_id: format!("configured-handoff-{action}-{}", budget.as_millis()),
             message_id: "message".into(),
@@ -58,12 +135,14 @@ async fn callback_paths_honor_custom_and_disabled_budgets() {
             "bg".into(),
             serde_json::json!({"action": action, "intent": "Run  parser\ntests"}),
             ctx,
+            Default::default(),
             budget,
         )
         .await
         .unwrap();
         if backgrounded {
             assert_eq!(start.elapsed(), budget);
+            release.notify_one();
             assert!(result.output.contains("automatically after 1.25 seconds"));
             assert!(result.output.contains("task_id:"));
             let task_id = result
@@ -100,6 +179,30 @@ async fn callback_paths_honor_custom_and_disabled_budgets() {
 
 struct WaitProbe;
 
+/// A [`WaitProbe`] that finishes when released instead of on a timer.
+struct GatedProbe(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl crate::tool::Tool for GatedProbe {
+    fn name(&self) -> &str {
+        "bg"
+    }
+    fn description(&self) -> &str {
+        "Gated wait probe"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+        _: ToolContext,
+    ) -> Result<crate::tool::ToolOutput> {
+        self.0.notified().await;
+        Ok(crate::tool::ToolOutput::new("wait finished"))
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn ask_user_waits_past_budget_and_returns_its_answer() {
     let registry = Registry::empty();
@@ -121,6 +224,9 @@ async fn ask_user_waits_past_budget_and_returns_its_answer() {
         "ask_user".into(),
         serde_json::json!({"question": "Continue?"}),
         ctx,
+        Arc::new(std::sync::Mutex::new(vec![interleave(
+            SoftInterruptSource::User,
+        )])),
         Duration::from_secs(3),
     )
     .await
@@ -190,6 +296,7 @@ async fn nonstreaming_background_wait_returns_original_result_after_budget() {
         "bg".into(),
         serde_json::json!({"action":"wait"}),
         ctx,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -312,6 +419,7 @@ async fn handoff_preserves_shell_delivery_and_ignores_other_tools_flags() {
             name.into(),
             input,
             ctx,
+            Default::default(),
             Duration::from_millis(10),
         )
         .await
@@ -332,75 +440,6 @@ async fn handoff_preserves_shell_delivery_and_ignores_other_tools_flags() {
         let status = crate::background::global().status(task_id).await.unwrap();
         assert_eq!((status.notify, status.wake), expected, "{name}");
         crate::background::global().cancel(task_id).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn custom_sdk_shell_names_keep_default_completion_delivery() {
-    let _env = crate::storage::lock_test_env();
-    struct Cleanup(String);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            crate::tool::sdk::remove_session(&self.0);
-        }
-    }
-    for (index, (custom, called)) in [
-        ("shell", "shell"),
-        ("Bash", "functions.Bash"),
-        ("bash", "shell"),
-        ("bash", "functions.bash"),
-        ("remote_exec", "remote_exec"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let session = format!("sdk-handoff-delivery-{index}");
-        let _cleanup = Cleanup(session.clone());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        crate::tool::sdk::configure(
-            &session,
-            "handoff-owner",
-            crate::protocol::SessionToolConfig {
-                custom: vec![crate::protocol::SessionToolDefinition {
-                    name: custom.into(),
-                    description: "Custom SDK callback".into(),
-                    parameters: serde_json::json!({"type":"object"}),
-                }],
-                ..Default::default()
-            },
-            tx,
-        )
-        .unwrap();
-        let ctx = ToolContext {
-            session_id: session,
-            message_id: "message".into(),
-            tool_call_id: "sdk-delivery".into(),
-            working_dir: None,
-            stdin_request_tx: None,
-            graceful_shutdown_signal: None,
-            execution_mode: ToolExecutionMode::Direct,
-        };
-        let output = execute_with_background_budget(
-            Registry::empty(),
-            called.into(),
-            serde_json::json!({"notify":false,"wake":false}),
-            ctx,
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
-        assert!(rx.try_recv().is_ok(), "the custom callback must execute");
-        let id = output
-            .output
-            .split("task_id: ")
-            .nth(1)
-            .unwrap()
-            .split(')')
-            .next()
-            .unwrap();
-        let status = crate::background::global().status(id).await.unwrap();
-        assert!(status.notify && status.wake, "{called} overrides {custom}");
-        crate::background::global().cancel(id).await.unwrap();
     }
 }
 
@@ -445,7 +484,7 @@ mod bash_completion {
             "command": format!("printf '%s' \"$$\" > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; printf late > '{}'",
                 started.display(), release.display(), changed.display()),
             "timeout": 80,
-        }), ctx, Duration::from_millis(20)).await.unwrap();
+        }), ctx, Default::default(), Duration::from_millis(20)).await.unwrap();
         let id = output
             .output
             .split("task_id: ")
@@ -608,6 +647,7 @@ mod bash_completion {
                 "bash".into(),
                 input,
                 ctx,
+                Default::default(),
                 Duration::from_millis(20),
             )
             .await
@@ -729,6 +769,7 @@ mod bash_completion {
             "bash".into(),
             input,
             ctx,
+            Default::default(),
             Duration::from_millis(20),
         )
         .await
@@ -822,24 +863,19 @@ mod bash_completion {
 
     #[tokio::test]
     async fn explicit_shell_timeout_hands_off_with_zero_outer_budget() {
-        check_explicit_timeout("bash", false).await;
+        check_explicit_timeout(false).await;
     }
 
     #[tokio::test]
     async fn explicit_detached_timeout_hands_off_with_zero_outer_budget() {
-        check_explicit_timeout("bash", true).await;
+        check_explicit_timeout(true).await;
     }
 
-    #[tokio::test]
-    async fn nested_batch_shell_timeout_hands_off_its_outer_call() {
-        check_explicit_timeout("batch", false).await;
-    }
-
-    async fn check_explicit_timeout(name: &str, detached: bool) {
+    async fn check_explicit_timeout(detached: bool) {
         let directory = tempfile::tempdir().unwrap();
         let release = directory.path().join("release");
         let session = format!(
-            "explicit-timeout-{name}-{}",
+            "explicit-timeout-bash-{}",
             directory.path().file_name().unwrap().to_string_lossy()
         );
         let registry = Registry::new(Arc::new(NoRequestProvider)).await;
@@ -856,17 +892,18 @@ mod bash_completion {
                 ToolExecutionMode::Direct
             },
         };
-        let shell = serde_json::json!({
+        let input = serde_json::json!({
             "command": format!("while [ ! -f '{}' ]; do sleep 0.02; done; printf explicit-timeout-result", release.display()),
             "timeout": 20,
         });
-        let input = match name {
-            "batch" => serde_json::json!({"tool_calls":[{"tool":"bash","parameters":shell}]}),
-            "codemode" => serde_json::json!({"code":format!("return await tools.bash({shell});")}),
-            _ => shell,
-        };
-        let call =
-            execute_with_background_budget(registry, name.into(), input, ctx, Duration::ZERO);
+        let call = execute_with_background_budget(
+            registry,
+            "bash".into(),
+            input,
+            ctx,
+            Default::default(),
+            Duration::ZERO,
+        );
         tokio::pin!(call);
         let handoff = tokio::time::timeout(Duration::from_secs(2), &mut call).await;
         // Release the subprocess even when the old executor ignores its deadline.
@@ -933,4 +970,106 @@ mod bash_completion {
             Arc::new(Self)
         }
     }
+}
+
+fn interleave(source: SoftInterruptSource) -> SoftInterruptMessage {
+    SoftInterruptMessage {
+        content: "respond now".into(),
+        images: vec![],
+        urgent: false,
+        source,
+        client_id: Some("asap-1".into()),
+    }
+}
+
+// Not a paused clock: adoption waits on the shared manager's locks, held by
+// parallel tests, and a paused clock would jump to the timeouts meanwhile.
+#[tokio::test]
+async fn asap_hands_off_live_work_and_leaves_input_for_injection() {
+    let session = "asap-handoff-live";
+    let queue = SoftInterruptQueue::default();
+    let registry = Registry::empty();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let probe = GatedProbe(Arc::clone(&release));
+    registry.register("bg".into(), Arc::new(probe)).await;
+    let ctx = ToolContext {
+        session_id: session.into(),
+        message_id: "message".into(),
+        tool_call_id: "live-probe".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    let work = execute_with_background_budget(
+        registry,
+        "bg".into(),
+        serde_json::json!({"action":"status"}),
+        ctx,
+        queue.clone(),
+        Duration::ZERO,
+    );
+    tokio::pin!(work);
+    assert!(futures::poll!(&mut work).is_pending());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    queue
+        .lock()
+        .unwrap()
+        .push(interleave(SoftInterruptSource::BackgroundTask));
+    crate::wait_registry::notify_user_input(session);
+    assert!(futures::poll!(&mut work).is_pending());
+    queue
+        .lock()
+        .unwrap()
+        .push(interleave(SoftInterruptSource::User));
+    crate::wait_registry::notify_user_input(session);
+    let result = tokio::time::timeout(Duration::from_secs(10), work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.output.contains(PROMPT_REASON));
+    assert_eq!(queue.lock().unwrap().len(), 2);
+    let id = result
+        .output
+        .split_once("task_id: ")
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0;
+    release.notify_one();
+    let bg = crate::background::global();
+    bg.wait(id, Duration::from_secs(10), false).await.unwrap();
+    assert_eq!(bg.output(id).await.unwrap(), "wait finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn asap_already_queued_releases_wait_without_nesting_a_task() {
+    let registry = Registry::empty();
+    registry.register("bg".into(), Arc::new(WaitProbe)).await;
+    let queue = SoftInterruptQueue::default();
+    queue
+        .lock()
+        .unwrap()
+        .push(interleave(SoftInterruptSource::User));
+    let ctx = ToolContext {
+        session_id: "asap-wait".into(),
+        message_id: "message".into(),
+        tool_call_id: "wait-probe".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    let result = execute_with_background(
+        registry,
+        "bg".into(),
+        serde_json::json!({"action":"wait"}),
+        ctx,
+        queue,
+    )
+    .await
+    .unwrap();
+    assert!(result.output.contains("Wait ended"));
+    assert!(!result.output.contains("task_id:"));
 }

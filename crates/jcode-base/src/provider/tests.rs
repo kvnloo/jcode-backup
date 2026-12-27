@@ -6,7 +6,7 @@ mod session_binding;
 mod startup_pool;
 use crate::provider::models::{ensure_model_allowed_for_subscription, filtered_display_models};
 
-fn with_clean_provider_test_env<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn with_clean_provider_test_env<T>(f: impl FnOnce() -> T) -> T {
     let _guard = crate::storage::lock_test_env();
     // Concrete provider runtimes live downstream (jcode-provider-*-runtime),
     // so base tests register shared stubs through the same composition-root
@@ -923,12 +923,15 @@ impl Provider for StubExternalRuntime {
         Ok(())
     }
     fn fork(&self) -> Arc<dyn Provider> {
-        Arc::new(StubExternalRuntime::new(
-            self.name,
-            self.provider_label,
-            self.api_method,
-            self.models,
-        ))
+        Arc::new(Self {
+            name: self.name,
+            provider_label: self.provider_label,
+            api_method: self.api_method,
+            models: self.models,
+            model: RwLock::new(self.model()),
+            credential_mode: RwLock::new(self.credential_mode()),
+            oauth_account: RwLock::new(self.oauth_account_label()),
+        })
     }
 
     fn set_oauth_account(&self, label: Option<&str>) -> anyhow::Result<()> {

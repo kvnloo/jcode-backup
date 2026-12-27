@@ -2,12 +2,30 @@
 //! probes inside the execution environment.
 
 use super::*;
+use tokio::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+#[path = "worker/share.rs"]
+mod share;
+#[cfg(test)]
+pub(crate) use share::serve_test_share;
+pub use share::share_mobile_device;
+
+/// Retirement stops admission on a same-binding turn rotation or clean input
+/// EOF. Revocation still drops the whole task, including its writer.
+#[derive(Default)]
+pub(crate) struct WorkerLifecycle {
+    pub(crate) ready: Option<oneshot::Sender<()>>,
+    pub(crate) retire: CancellationToken,
+    pub(crate) images: Option<Arc<ReceiptImages>>,
+    /// Only a verified replacement targets an active turn. Do not admit RPCs
+    /// until the local owner accepts this socket after the upgrade.
+    pub(crate) recovery: Option<(String, oneshot::Receiver<()>)>,
+}
 
 /// Serve tool calls from `reader`, answering on `writer`, until EOF.
 ///
-/// The worker holds no model credentials and no conversation: it only sees
-/// the tool name, its input, and the identifiers needed to key background
-/// tasks and file locks.
+/// This unbound command transport cannot handle inference or video requests.
 pub async fn run_worker<R, W>(reader: R, writer: W) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -25,27 +43,85 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    run_worker_bound(reader, writer, set_global_worker_mode, None, None).await
+    run_worker_bound(
+        reader,
+        writer,
+        set_global_worker_mode,
+        None,
+        WorkerLifecycle::default(),
+    )
+    .await
 }
 
-// Abort all child work even when the owner is dropped or a read fails.
-#[derive(Default)]
-struct WorkerTasks(Vec<tokio::task::AbortHandle>);
-
-impl Drop for WorkerTasks {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
+/// Run a routed call so Alt+B/Ctrl+B can hand it off to the background.
+///
+/// For hosted (serverless) sessions the agent loop lives in the gateway, so
+/// the local agent never registers the call it is "awaiting". Without this,
+/// the server answered every background request with "No running tool to
+/// move to background" while e.g. a long `bg wait` blocked the turn.
+async fn execute_backgroundable(
+    registry: &Registry,
+    name: String,
+    input: serde_json::Value,
+    ctx: ToolContext,
+) -> Result<ToolOutput> {
+    let session_id = ctx.session_id.clone();
+    let Some(signal) = crate::server::background_tool_signal_for_session(&session_id) else {
+        return registry.execute_local(&name, input, ctx).await;
+    };
+    let display_name = input
+        .get("intent")
+        .and_then(|v| v.as_str())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::util::truncate_str(&s, 28).to_string());
+    let call_id = ctx.tool_call_id.clone();
+    let registry = registry.clone();
+    let tool_name = name.clone();
+    let work = tokio::spawn(async move { registry.execute_local(&tool_name, input, ctx).await });
+    // Aborting the outer call (gateway Cancel, disconnect) must still stop
+    // foreground work. Disarmed once the work is adopted by the background.
+    struct AbortGuard(Option<tokio::task::AbortHandle>);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
         }
     }
+    let mut guard = AbortGuard(Some(work.abort_handle()));
+    let mut work = work;
+    signal.reset();
+    let running = crate::running_tool_registry::register(&session_id, &call_id, &name);
+    let result = tokio::select! {
+        biased;
+        res = &mut work => res.map_err(|e| anyhow::anyhow!("Tool task panicked: {e}"))?,
+        _ = signal.notified() => {
+            drop(running);
+            guard.0 = None;
+            signal.reset();
+            let info = crate::background::global()
+                .adopt_with_options(&name, display_name, &session_id, true, false, work)
+                .await;
+            return Ok(ToolOutput::new(format!(
+                "Tool '{}' was moved to background by user request (task_id: {}).\n\n{}",
+                name,
+                info.task_id,
+                crate::tool::BACKGROUND_WAIT_GUIDANCE
+            )).with_metadata(serde_json::json!({"background": true, "task_id": info.task_id})));
+        }
+    };
+    drop(running);
+    guard.0 = None;
+    result
 }
 
-async fn run_worker_bound<R, W>(
+pub(super) async fn run_worker_bound<R, W>(
     reader: R,
-    mut writer: W,
+    writer: W,
     set_global_worker_mode: bool,
     binding: Option<(String, Option<PathBuf>)>,
-    ready: Option<oneshot::Sender<()>>,
+    lifecycle: WorkerLifecycle,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -54,41 +130,129 @@ where
     if set_global_worker_mode {
         WORKER_MODE.store(true, Ordering::Relaxed);
     }
-    let registry = Registry::new(Arc::new(NoModel)).await;
-    let (results, mut outgoing) = mpsc::unbounded_channel::<Frame>();
-    let mut write_task = tokio::spawn(async move {
-        while let Some(frame) = outgoing.recv().await {
-            let Ok(mut line) = serde_json::to_string(&frame) else {
-                continue;
-            };
-            line.push('\n');
-            if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
-        }
-    });
+    serve_worker(reader, writer, binding, lifecycle, None).await
+}
 
-    let _writer_guard = WorkerTasks(vec![write_task.abort_handle()]);
-    let mut tasks = WorkerTasks::default();
-    if let Some(ready) = ready {
+async fn serve_worker<R, W>(
+    reader: R,
+    writer: W,
+    binding: Option<(String, Option<PathBuf>)>,
+    lifecycle: WorkerLifecycle,
+    device: Option<share::Access<'_>>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let registry = Registry::new(Arc::new(NoModel)).await;
+    let (results, outgoing) = mpsc::unbounded_channel::<Frame>();
+    let mut write_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        transport::write_frames(writer, outgoing),
+    ));
+    let mut tasks = tokio::task::JoinSet::<u64>::new();
+    let mut seen = std::collections::HashSet::new();
+    let callbacks = worker_callbacks::ReturnPaths::default();
+    if let Some(ready) = lifecycle.ready {
         ready
             .send(())
             .map_err(|()| anyhow::anyhow!("worker startup cancelled"))?;
     }
-    let mut running: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
-    let mut lines = BufReader::new(reader).lines();
-    loop {
-        let line = tokio::select! {
-            line = lines.next_line() => line?,
-            result = &mut write_task => {
-                result.context("execution worker writer task failed")?;
-                anyhow::bail!("execution worker writer disconnected");
+    if let Some((_, accepted)) = lifecycle.recovery {
+        accepted.await.context("worker recovery cancelled")?;
+    }
+    let mut running: HashMap<u64, (tokio::task::AbortHandle, Option<Instant>)> = HashMap::new();
+    let mut reader = BufReader::new(reader);
+    let mut draining = false;
+    let mut terminal_flush: Option<Instant> = None;
+    let mut expired_callbacks = HashMap::new();
+    let mut deadline = std::pin::pin!(tokio::time::sleep(TOOL_REPLY_TIMEOUT));
+    let flush_by = 'serve: loop {
+        // Pin across task completions. Recreating a partially read frame here
+        // could discard its prefix or accidentally accept a different request.
+        let mut next = std::pin::pin!(transport::read_frame(&mut reader));
+        let frame = loop {
+            if draining && tasks.is_empty() {
+                let limit = deadline.deadline();
+                break 'serve terminal_flush.unwrap_or(limit).max(limit);
+            }
+            tokio::select! {
+                biased;
+                _ = lifecycle.retire.cancelled(), if !draining => {
+                    draining = true;
+                    deadline.as_mut().reset(Instant::now() + TOOL_REPLY_TIMEOUT);
+                }
+                _ = &mut deadline, if draining => {
+                    // Recheck at the cutoff, not on rotation. A Bash that has
+                    // since settled or been cancelled grants no extra time.
+                    let Some(until) = running.values()
+                        .filter(|(task, _)| !task.is_finished())
+                        .filter_map(|(_, limit)| *limit)
+                        .max().filter(|limit| *limit > Instant::now()) else {
+                        anyhow::bail!("execution worker drain timed out");
+                    };
+                    // Close callback waiters through their normal InferEnd
+                    // error path. Nothing else inherits the Bash extension.
+                    expired_callbacks = callbacks.expire();
+                    for (id, (task, terminal)) in &running {
+                        if terminal.is_none() && !expired_callbacks.contains_key(id) {
+                            task.abort();
+                        }
+                    }
+                    deadline.as_mut().reset(until);
+                }
+                result = &mut write_task => {
+                    result.context("execution worker writer task failed")??;
+                    anyhow::bail!("execution worker writer disconnected");
+                }
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => match result {
+                    Ok(id) => {
+                        if let Some((_, Some(limit))) = running.remove(&id) && draining {
+                            // A joined task has queued its receipt, not written it.
+                            terminal_flush = Some(limit.min(Instant::now() + transport::WRITE_LIMIT));
+                        }
+                    }
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => return Err(err).context("execution worker request task failed"),
+                },
+                frame = &mut next => break frame?,
             }
         };
-        let Some(line) = line else { break };
-        running.retain(|_, task| !task.is_finished());
-        match serde_json::from_str::<Frame>(&line) {
-            Ok(Frame::Call {
+        let Some(frame) = frame else {
+            // The owner must not reuse this worker while its writer drains.
+            lifecycle.retire.cancel();
+            // A shared device's EOF can mean its access lease was revoked.
+            if device.is_some() {
+                return Ok(());
+            }
+            // A clean input half-close does not invalidate already queued
+            // replies. Never wait for new work or extend a rotation deadline.
+            let limit = tokio::time::Instant::now() + transport::WRITE_LIMIT;
+            break if draining {
+                limit.min(deadline.deadline())
+            } else {
+                limit
+            };
+        };
+        // Check the *original* frame before binding substitutions, callbacks,
+        // probes or task creation. New RPC kinds are denied by default.
+        if let Some(access) = &device {
+            access.admit(&frame)?;
+        }
+        if let Some(id) = frame.request_id() {
+            // Check at admission too: retirement can race a ready frame. Only
+            // cancels and inference receipts for existing RPCs may still pass.
+            if lifecycle.retire.is_cancelled() {
+                continue;
+            }
+            // IDs may arrive out of order under parallel dispatch. Retain the
+            // ledger after completion and cancellation, not just while running.
+            anyhow::ensure!(
+                id != 0 && seen.len() < 1_000_000 && seen.insert(id),
+                "duplicate or invalid worker request ID"
+            );
+        }
+        match frame {
+            Frame::Call {
                 id,
                 name,
                 input,
@@ -97,13 +261,49 @@ where
                 tool_call_id,
                 working_dir,
                 outer_handoff,
-            }) => {
+                bash_terminal_v1,
+            } => {
+                let session_bound = working_dir.is_none()
+                    && binding
+                        .as_ref()
+                        .is_some_and(|(bound, _)| bound == &session_id);
+                // Swarm children share this socket, not their parent's transcript.
+                let images = lifecycle
+                    .images
+                    .as_ref()
+                    .filter(|_| {
+                        name == "read"
+                            && binding.as_ref().is_some_and(|(bound, _)| {
+                                bound == &session_id
+                                    || session_id
+                                        .split_once("::")
+                                        .is_some_and(|(_, sid)| sid == bound)
+                            })
+                    })
+                    .cloned();
                 let (session_id, working_dir) =
                     binding.clone().unwrap_or((session_id, working_dir));
+                let shared = device.is_some();
+                let terminal = bash_terminal_v1
+                    .filter(|ms| {
+                        cfg!(unix)
+                            && binding.is_some()
+                            && !shared
+                            && name == "bash"
+                            && input.get("run_in_background").and_then(Value::as_bool) != Some(true)
+                            && (1..=crate::tool::bash::MAX_TERMINAL_TIMEOUT_MS).contains(ms)
+                    })
+                    .map(|ms| (ms, Instant::now() + Duration::from_millis(ms)));
                 let results = results.clone();
                 let registry = registry.clone();
-                let task = tokio::spawn(async move {
-                    let outcome = if ROUTED.contains(&name.as_str()) {
+                let task = tasks.spawn(async move {
+                    let outcome = if bash_terminal_v1.is_some() && terminal.is_none() {
+                        Err(anyhow::anyhow!("Invalid terminal Bash request; tool not started"))
+                    } else if name == video::METHOD {
+                        video::sample_on_worker(session_bound, input).await
+                    } else if name == speech::METHOD && session_bound {
+                        crate::tool::sdk::execute_jarvis_speech(&session_id, input).await
+                    } else if ROUTED.contains(&name.as_str()) {
                         let ctx = ToolContext {
                             session_id,
                             message_id,
@@ -113,8 +313,24 @@ where
                             graceful_shutdown_signal: None,
                             execution_mode: ToolExecutionMode::AgentTurn,
                         };
-                        let call = registry.execute_local(&name, input, ctx);
-                        if outer_handoff {
+                        let call_id = images.as_ref().map(|_| ctx.tool_call_id.clone());
+                        let result = if shared {
+                            crate::tool::bash::SHARED_DEVICE_CALL
+                                .scope((), registry.execute_local(&name, input, ctx))
+                                .await
+                        } else if let Some((ms, deadline)) = terminal {
+                            // Only the gateway can adopt this call. Bound even
+                            // pre-launch waits, allowing time to reap on expiry.
+                            let work = crate::tool::bash::TERMINAL_CALL
+                                .scope((ms, deadline), registry.execute_local(&name, input, ctx));
+                            match tokio::time::timeout_at(deadline + Duration::from_secs(10), work).await {
+                                Ok(result) => result,
+                                Err(_) => Ok(ToolOutput::new(
+                                    "Bash outcome unconfirmed. Check for partial effects and do not replay."
+                                ).with_metadata(serde_json::json!({"bash_outcome_unknown": true, "exit_code": null}))),
+                            }
+                        } else if outer_handoff {
+                            let call = registry.execute_local(&name, input, ctx);
                             let handoff = jcode_agent_runtime::InterruptSignal::new();
                             let (_owner, call) =
                                 super::super::handoff::scope_with_task(call, handoff.clone());
@@ -123,13 +339,17 @@ where
                                 biased;
                                 result = &mut call => result,
                                 _ = handoff.notified() => {
-                                    if results.send(Frame::HandoffRequest { id }).is_err() { return; }
+                                    if results.send(Frame::HandoffRequest { id }).is_err() { return id; }
                                     call.await
                                 }
                             }
                         } else {
-                            call.await
+                            execute_backgroundable(&registry, name.clone(), input, ctx).await
+                        };
+                        if let (Some(images), Some(id), Ok(output)) = (images, call_id, &result) {
+                            images.remember(id, output);
                         }
+                        result
                     } else {
                         Err(anyhow::anyhow!(
                             "tool `{name}` does not run in the execution environment"
@@ -166,76 +386,162 @@ where
                             "Execution worker output closed for call {id}"
                         ));
                     }
+                    id
                 });
-                tasks.0.retain(|task| !task.is_finished());
-                tasks.0.push(task.abort_handle());
-                running.insert(id, task.abort_handle());
+                let drain_by = terminal.map(|(_, deadline)| {
+                    deadline + transport::WRITE_LIMIT + Duration::from_secs(15)
+                });
+                running.insert(id, (task, drain_by));
             }
-            Ok(Frame::Cancel { id }) => {
-                if let Some(task) = running.remove(&id) {
+            Frame::Infer {
+                id,
+                binding: capability,
+                messages,
+                tools,
+                system,
+                callback_v1,
+            } => {
+                let callbacks = callbacks.clone();
+                let results = results.clone();
+                // Claim the coordinator generation in frame order, not in task
+                // scheduling order. Even a cancelled, unpolled root starts empty.
+                let bound = match &binding {
+                    Some((session, _)) if !capability.trim().is_empty() => {
+                        crate::serverless_client::bound_inference_provider(
+                            &capability,
+                            session,
+                            callback_v1.is_some_and(|mode| mode.coordinator),
+                        )
+                    }
+                    _ => Err(anyhow::anyhow!("inference requires a bound reverse worker")),
+                };
+                let task = tasks.spawn(async move {
+                    let result: Result<_> = async {
+                        let (provider, observer) = bound?;
+                        if let Some(mode) = callback_v1 {
+                            anyhow::ensure!(
+                                mode.owns_loop == provider.owns_agent_loop()
+                                    && mode.handles_tools == provider.handles_tools_internally(),
+                                "worker provider ownership changed before inference"
+                            );
+                        } else {
+                            anyhow::ensure!(
+                                !provider.handles_tools_internally() || provider.owns_agent_loop(),
+                                "worker native callbacks require an upgraded gateway"
+                            );
+                        }
+                        let outbound =
+                            crate::message::video::for_provider(&messages, provider.as_ref())?;
+                        let stream = provider.complete(&outbound, &tools, &system, None).await?;
+                        // Only observe the bound provider's own stream, never a gateway receipt.
+                        let observe = observer.observe(provider.as_ref());
+                        let stream = Box::pin(futures::StreamExt::inspect(stream, observe));
+                        callbacks
+                            .forward(id, provider.as_ref(), callback_v1, stream, &results)
+                            .await?;
+                        Ok(observer)
+                    }
+                    .await;
+                    let send_end = |error| results.send(Frame::InferEnd { id, error }).is_ok();
+                    let sent = match result {
+                        Ok(observer) => observer.finish(|| send_end(None)),
+                        Err(error) => send_end(Some(format!("{error:#}"))),
+                    };
+                    if !sent {
+                        crate::logging::debug("Inference writer closed before completion");
+                    }
+                    id
+                });
+                running.insert(id, (task, None));
+            }
+            Frame::Cancel { id } => {
+                if let Some((task, _)) = running.remove(&id) {
                     task.abort();
                 }
             }
-            Ok(Frame::ProbeEnv { id, working_dir }) => {
+            Frame::ProbeEnv {
+                id,
+                health_only: true,
+                ..
+            } => {
+                // An idle-link check must not depend on the checkout, git or
+                // an unresponsive mounted filesystem.
+                let info = WorkerEnvInfo {
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                    hostname: None,
+                    working_dir: None,
+                    git_branch: None,
+                };
+                if results.send(Frame::EnvInfo { id, info }).is_err() {
+                    anyhow::bail!("execution worker writer disconnected");
+                }
+            }
+            Frame::ProbeEnv {
+                id, working_dir, ..
+            } => {
                 let results = results.clone();
                 let working_dir = binding
                     .as_ref()
                     .map(|(_, dir)| dir.clone())
                     .unwrap_or(working_dir);
-                let task = tokio::spawn(async move {
+                let task = tasks.spawn(async move {
                     let info = collect_worker_env(working_dir).await;
                     if results.send(Frame::EnvInfo { id, info }).is_err() {
                         crate::logging::debug("Remote event receiver disconnected before delivery");
                     }
+                    id
                 });
-                tasks.0.retain(|task| !task.is_finished());
-                tasks.0.push(task.abort_handle());
+                running.insert(id, (task, None));
             }
-            Ok(Frame::RunHook {
+            Frame::RunHook {
                 id,
                 command,
                 stdin_json,
                 working_dir,
                 timeout_ms,
-            }) => {
+            } => {
                 let working_dir = binding
                     .as_ref()
                     .map(|(_, dir)| dir.clone())
                     .unwrap_or(working_dir);
                 let results = results.clone();
-                let task = tokio::spawn(async move {
+                let task = tasks.spawn(async move {
                     let outcome =
                         execute_worker_hook(&command, &stdin_json, working_dir, timeout_ms).await;
                     if results.send(Frame::HookResult { id, outcome }).is_err() {
                         crate::logging::debug("Remote event receiver disconnected before delivery");
                     }
+                    id
                 });
-                tasks.0.retain(|task| !task.is_finished());
-                tasks.0.push(task.abort_handle());
-                running.insert(id, task.abort_handle());
+                running.insert(id, (task, None));
             }
-            Ok(
-                Frame::Result { .. }
-                | Frame::EnvInfo { .. }
-                | Frame::HookResult { .. }
-                | Frame::HandoffRequest { .. }
-                | Frame::OutputChunk { .. },
-            )
-            | Err(_) => {}
+            Frame::InferReceipt {
+                id,
+                request_id,
+                content,
+                is_error,
+            } => {
+                // A receipt can cross the drain timeout on the wire. Consume
+                // only that exact outstanding ID pair, and only once.
+                if let Some(expected) = expired_callbacks.remove(&id) {
+                    anyhow::ensure!(expected == request_id, "mismatched native tool receipt");
+                } else {
+                    callbacks.deliver(id, request_id, content, is_error)?;
+                }
+            }
+            _ => anyhow::bail!("unexpected reply on worker request channel"),
         }
-    }
-    for task in running.into_values() {
-        task.abort();
-    }
-    // Probes are tasks too. EOF must not leave them holding the writer open.
-    for task in &tasks.0 {
-        task.abort();
-    }
+    };
+    // Joining a request only means its reply was queued. Abort unfinished
+    // work on EOF, then flush the original socket. Protocol errors and owner
+    // cancellation still drop both tasks and writer without draining.
+    drop(tasks);
     drop(results);
-    write_task
+    tokio::time::timeout_at(flush_by, write_task)
         .await
-        .map_err(|error| anyhow::anyhow!("Execution worker writer task failed: {error}"))?;
-    Ok(())
+        .context("execution worker drain timed out")?
+        .context("execution worker writer task failed")?
 }
 
 pub(super) async fn collect_worker_env(working_dir: Option<PathBuf>) -> WorkerEnvInfo {
@@ -298,10 +604,10 @@ pub(super) async fn collect_worker_env(working_dir: Option<PathBuf>) -> WorkerEn
 // The caller keeps the leader unreaped until output is drained, so its PID
 // cannot be recycled while this guard can still signal the group.
 #[cfg(unix)]
-struct HookGroup(Option<tokio::process::Child>);
+pub(in crate::tool) struct RequestGroup(pub(in crate::tool) Option<tokio::process::Child>);
 
 #[cfg(unix)]
-impl Drop for HookGroup {
+impl Drop for RequestGroup {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take()
             && let Some(id) = child.id()
@@ -309,13 +615,14 @@ impl Drop for HookGroup {
             if let Err(error) = jcode_sys::kill_group(id as i32, libc::SIGKILL)
                 && error.raw_os_error() != Some(libc::ESRCH)
             {
-                crate::logging::warn("Could not terminate remote hook process group");
+                crate::logging::warn("Could not terminate remote process group");
+                let _ = child.start_kill();
             }
             // Aborting the request drops its future. Keep an explicit waiter:
             // Tokio orphan cleanup need not run while a peer hook stays live.
             tokio::spawn(async move {
                 if child.wait().await.is_err() {
-                    crate::logging::warn("Could not reap remote hook process");
+                    crate::logging::warn("Could not reap remote process");
                 }
             });
         }
@@ -349,10 +656,11 @@ pub(super) async fn execute_worker_hook(
         };
     };
     #[cfg(unix)]
-    let mut group = HookGroup(Some(child));
+    let mut group = RequestGroup(Some(child));
     #[cfg(not(unix))]
     let mut child = child;
-    let timeout = std::time::Duration::from_millis(timeout_ms.max(100));
+    let timeout =
+        std::time::Duration::from_millis(timeout_ms.clamp(100, BACKGROUND_COMMAND_TIMEOUT_MS));
     let complete = async {
         use tokio::io::AsyncReadExt;
         #[cfg(unix)]
@@ -417,7 +725,15 @@ pub async fn connect_worker_to_gateway(
     grant: &str,
     working_dir: Option<&std::path::Path>,
 ) -> Result<()> {
-    connect_worker_to_gateway_ready(gateway_addr, session_id, grant, working_dir, None).await
+    connect_worker_to_gateway_ready(
+        gateway_addr,
+        session_id,
+        grant,
+        working_dir,
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .await
 }
 
 /// Like `connect_worker_to_gateway`, notifying only after upgrade and tool initialization.
@@ -427,7 +743,30 @@ pub async fn connect_worker_to_gateway_ready(
     session_id: &str,
     grant: &str,
     working_dir: Option<&std::path::Path>,
+    client_env: uuid::Uuid,
     ready: Option<oneshot::Sender<()>>,
+) -> Result<()> {
+    connect_worker_to_gateway_controlled(
+        gateway_addr,
+        session_id,
+        grant,
+        working_dir,
+        client_env,
+        WorkerLifecycle {
+            ready,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn connect_worker_to_gateway_controlled(
+    gateway_addr: &str,
+    session_id: &str,
+    grant: &str,
+    working_dir: Option<&std::path::Path>,
+    client_env: uuid::Uuid,
+    lifecycle: WorkerLifecycle,
 ) -> Result<()> {
     if session_id.is_empty()
         || !session_id
@@ -438,6 +777,10 @@ pub async fn connect_worker_to_gateway_ready(
     }
     if grant.contains(['\r', '\n'])
         || working_dir.is_some_and(|dir| dir.to_string_lossy().contains(['\r', '\n']))
+        || lifecycle
+            .recovery
+            .as_ref()
+            .is_some_and(|(id, _)| !jcode_serverless::gateway::valid_session_id(id))
     {
         anyhow::bail!("invalid execution worker upgrade header");
     }
@@ -486,9 +829,27 @@ pub async fn connect_worker_to_gateway_ready(
             .connect(name, tcp)
             .await
             .with_context(|| format!("TLS handshake with {host} failed"))?;
-        upgrade_and_serve_ready(stream, &host, session_id, grant, working_dir, ready).await
+        upgrade_and_serve_ready(
+            stream,
+            &host,
+            session_id,
+            grant,
+            working_dir,
+            client_env,
+            lifecycle,
+        )
+        .await
     } else {
-        upgrade_and_serve_ready(tcp, &addr, session_id, grant, working_dir, ready).await
+        upgrade_and_serve_ready(
+            tcp,
+            &addr,
+            session_id,
+            grant,
+            working_dir,
+            client_env,
+            lifecycle,
+        )
+        .await
     }
 }
 
@@ -498,7 +859,8 @@ async fn upgrade_and_serve_ready<S>(
     session_id: &str,
     grant: &str,
     working_dir: Option<&std::path::Path>,
-    ready: Option<oneshot::Sender<()>>,
+    client_env: uuid::Uuid,
+    lifecycle: WorkerLifecycle,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -506,13 +868,19 @@ where
     let addr = host_header;
     // Only the on-demand application worker signals readiness. The standalone
     // CLI retries on EOF, so it must never advertise idle-close support.
-    let idle = if ready.is_some() {
+    let idle = if lifecycle.ready.is_some() {
         format!(",{}", jcode_serverless::gateway::CAP_IDLE_CLOSE_V1)
     } else {
         String::new()
     };
+    // Only offer group cancellation on platforms where we can enforce it.
+    let terminal = if cfg!(unix) {
+        format!(",{}", jcode_serverless::gateway::CAP_BASH_TERMINAL_V1)
+    } else {
+        String::new()
+    };
     let mut req = format!(
-        "POST /v1/sessions/{session_id}/worker HTTP/1.1\r\nHost: {addr}\r\n{}: {grant}\r\n{}: {},{},{},{}{idle}\r\nUpgrade: {}\r\nConnection: Upgrade\r\n",
+        "POST /v1/sessions/{session_id}/worker HTTP/1.1\r\nHost: {addr}\r\n{}: {grant}\r\n{}: {},{},{},{}{idle}{terminal}\r\nUpgrade: {}\r\nConnection: Upgrade\r\n",
         jcode_serverless::auth_proxy::GRANT_HEADER,
         jcode_serverless::gateway::CAPABILITIES_HEADER,
         jcode_serverless::gateway::CAP_EXEC_WORKER_V1,
@@ -521,6 +889,16 @@ where
         jcode_serverless::gateway::CAP_RUN_HOOK_V1,
         jcode_serverless::gateway::WORKER_UPGRADE_PROTOCOL,
     );
+    req.push_str(&format!(
+        "{}: {client_env}\r\n",
+        jcode_serverless::gateway::CLIENT_ENV_HEADER
+    ));
+    if let Some((turn_id, _)) = &lifecycle.recovery {
+        req.push_str(&format!(
+            "{}: {turn_id}\r\n",
+            jcode_serverless::gateway::TURN_ID_HEADER
+        ));
+    }
     let env_name = worker_env_name();
     if let Some(name) = env_name
         .map(|n| sanitize_env_name(&n))
@@ -544,14 +922,37 @@ where
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).await?;
-    if status_line.split_whitespace().take(2).collect::<Vec<_>>() != ["HTTP/1.1", "101"] {
+    if reader.read_line(&mut status_line).await? == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    let mut status = status_line.split_whitespace();
+    let (version, code) = (status.next(), status.next());
+    if (version, code) != (Some("HTTP/1.1"), Some("101")) {
+        if version == Some("HTTP/1.1")
+            && let Some(code) = code
+            && crate::network_retry::transient_gateway_status(
+                code.parse().context("invalid worker upgrade status code")?,
+            )
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "gateway temporarily unavailable for worker upgrade",
+            )
+            .into());
+        }
         anyhow::bail!("gateway rejected worker upgrade: {}", status_line.trim());
     }
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "worker upgrade ended before headers completed",
+            )
+            .into());
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
     }
@@ -565,7 +966,7 @@ where
             session_id.to_string(),
             working_dir.map(std::path::Path::to_path_buf),
         )),
-        ready,
+        lifecycle,
     )
     .await
 }
@@ -588,4 +989,90 @@ pub(super) fn worker_env_name() -> Option<String> {
 
 pub async fn run_worker_stdio() -> Result<()> {
     run_worker(tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+#[cfg(all(test, unix))]
+#[path = "worker/terminal_tests.rs"]
+mod terminal_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{Duration, timeout};
+
+    enum Close {
+        Rotate,
+        Eof,
+        StalledEof,
+    }
+
+    #[tokio::test]
+    async fn retiring_worker_flushes_a_backpressured_terminal_reply_before_eof() {
+        check_backpressured_reply(Close::Rotate).await;
+    }
+
+    #[tokio::test]
+    async fn input_eof_flushes_a_backpressured_terminal_reply() {
+        check_backpressured_reply(Close::Eof).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_eof_flush_is_bounded_by_one_write_limit() {
+        check_backpressured_reply(Close::StalledEof).await;
+    }
+
+    async fn check_backpressured_reply(close: Close) {
+        let (mut input, reader) = tokio::io::duplex(1024);
+        let (writer, mut output) = tokio::io::duplex(1);
+        let lifecycle = WorkerLifecycle::default();
+        let retire = lifecycle.retire.clone();
+        let mut worker = tokio::spawn(run_worker_bound(reader, writer, false, None, lifecycle));
+        // An unsupported tool gives a deterministic terminal result without
+        // invoking any local tools. Only one byte can reach the peer at a time.
+        let call = serde_json::json!({
+            "type": "call", "id": 7, "name": "unsupported", "input": {},
+            "session_id": "s", "message_id": "m", "tool_call_id": "t"
+        });
+        input
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut bytes = vec![0];
+        timeout(Duration::from_secs(5), output.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(close, Close::Rotate) {
+            retire.cancel();
+        } else {
+            input.shutdown().await.unwrap();
+        }
+        tokio::time::pause();
+        assert!(timeout(Duration::from_secs(1), &mut worker).await.is_err());
+        assert!(retire.is_cancelled(), "cannot reuse a half-closed worker");
+        if matches!(close, Close::StalledEof) {
+            let result = timeout(transport::WRITE_LIMIT, worker)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.is_err());
+            return;
+        }
+        tokio::time::resume();
+        timeout(Duration::from_secs(5), output.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert!(matches!(
+            serde_json::from_slice::<Frame>(&bytes).unwrap(),
+            Frame::Result {
+                id: 7,
+                error: Some(_),
+                ..
+            }
+        ));
+    }
 }

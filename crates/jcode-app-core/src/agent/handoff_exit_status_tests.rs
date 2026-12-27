@@ -38,6 +38,7 @@ async fn handed_off_shell_preserves_exit_status_for_aliases_and_both_shell_paths
             name.into(),
             serde_json::json!({"command":format!("while [ ! -f '{}' ]; do sleep 0.02; done; printf shell-result; {termination}", release.display()),"timeout":80}),
             ctx,
+            SoftInterruptQueue::default(),
             Duration::from_millis(20),
         ).await.unwrap();
         let id = output

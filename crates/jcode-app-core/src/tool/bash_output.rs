@@ -10,7 +10,14 @@ pub(super) fn format_command_output(mut output: String, exit_code: Option<i32>) 
     match exit_code {
         Some(0) => {}
         Some(code) => output.push_str(&format!("\n\nExit code: {code}")),
-        None => output.push_str("\n\nCommand terminated without an exit code"),
+        None => {
+            if output.trim().is_empty() {
+                output.clear();
+            } else {
+                output.push_str("\n\n");
+            }
+            output.push_str("Command terminated without an exit code.");
+        }
     }
 
     if output.trim().is_empty() {
@@ -20,11 +27,9 @@ pub(super) fn format_command_output(mut output: String, exit_code: Option<i32>) 
     }
 }
 
-pub(super) fn command_tool_output(output: String, exit_code: Option<i32>) -> ToolOutput {
-    let output = ToolOutput::new(format_command_output(output, exit_code));
-    if exit_code == Some(0) {
-        output
-    } else {
-        output.with_metadata(serde_json::json!({"exit_code": exit_code}))
-    }
+/// Carry the process status separately from arbitrary stdout. In particular,
+/// a successful RPC can have a nonzero exit or have ended on a signal.
+pub(super) fn command_receipt(output: String, exit_code: Option<i32>) -> ToolOutput {
+    ToolOutput::new(format_command_output(output, exit_code))
+        .with_metadata(serde_json::json!({"exit_code": exit_code}))
 }

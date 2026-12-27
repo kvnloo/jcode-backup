@@ -377,6 +377,7 @@ pub(super) async fn execute(
         // The submitting device is not necessarily the selected executor.
         // Follow env switches/reconnections, including during long tools.
         let sample_execution = || async {
+            super::remote_exec::refresh_activity(&session_id);
             if let Some(report) = &report_execution {
                 report(
                     super::remote_exec::selected_worker_usage(&session_id, None)
@@ -438,6 +439,12 @@ pub(super) async fn execute(
         });
     }
     let result = agent.continue_turn_after_failover(&lease, None, tx).await;
+    // The gateway may stop polling us at either cleanup await below.
+    if let Err(error) = &result
+        && let Some(report) = jcode_serverless::gateway::LiveTurnProgress::failure_reporter()
+    {
+        report(error);
+    }
     if !pumps.is_empty() {
         pumps.shutdown().await;
         // Interleaves that arrived after the last safe point were not
@@ -474,21 +481,14 @@ pub(super) async fn execute(
         .rev()
         .find(|message| message.role == Role::Assistant && !prior_message_ids.contains(&message.id))
         .map_or_else(String::new, |message| {
-            message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            crate::message::provider_native::visible_text_parts(&message.content).join("\n")
         });
     Ok(TurnResult {
         usage: None,
         served_account: None,
         response,
         context: Some(TurnContext {
+            tool_scope: None,
             jarvis: None,
             worker_owns_loop: false,
             worker_handles_tools: false,
@@ -497,6 +497,7 @@ pub(super) async fn execute(
             supports_inline_html: false,
             submitting_client_env: None,
             route: None,
+            account_quota: Default::default(),
             allow_account_failover: false,
             allow_model_fallback: None,
             retry_recoverable_rate_limits: false,
@@ -999,6 +1000,7 @@ mod tests {
         restore(&ctx, "shared", &req, &mut session).unwrap();
         assert_eq!(session.messages.len(), 3);
         req.context = Some(TurnContext {
+            tool_scope: None,
             jarvis: None,
             worker_owns_loop: false,
             worker_handles_tools: false,
@@ -1007,6 +1009,7 @@ mod tests {
             supports_inline_html: false,
             submitting_client_env: None,
             route: None,
+            account_quota: Default::default(),
             allow_account_failover: false,
             allow_model_fallback: None,
             retry_recoverable_rate_limits: false,
@@ -1046,6 +1049,7 @@ mod tests {
             )
             .unwrap();
         req.context = Some(TurnContext {
+            tool_scope: None,
             jarvis: None,
             worker_owns_loop: false,
             worker_handles_tools: false,
@@ -1054,6 +1058,7 @@ mod tests {
             supports_inline_html: false,
             submitting_client_env: None,
             route: None,
+            account_quota: Default::default(),
             allow_account_failover: false,
             allow_model_fallback: None,
             retry_recoverable_rate_limits: false,

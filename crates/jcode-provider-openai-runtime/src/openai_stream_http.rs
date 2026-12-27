@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(crate) struct TenantHttp<'a> {
+    pub(crate) endpoint: &'a str,
+    pub(crate) fallbacks:
+        &'a std::sync::RwLock<jcode_base::provider::external::TenantNativeFallbacks>,
+    /// Selected by the local, opt-in plan ladder, never by the SSE payload.
+    pub(crate) plan_model: Option<&'static str>,
+}
+
 pub(crate) async fn stream_response(
     client: Client,
     credentials: Arc<RwLock<CodexCredentials>>,
@@ -16,12 +25,18 @@ pub(crate) async fn stream_response(
         initial_status_detail,
         tx,
         None,
+        None,
+        None,
     )
     .await
 }
 
 /// The tenant variant shares the complete native HTTP parser but does not read
 /// saved credentials, account quota state, or persist model/usage caches.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit tenant and turn-local media binding"
+)]
 pub(crate) async fn stream_response_explicit(
     client: Client,
     credentials: Arc<RwLock<CodexCredentials>>,
@@ -29,8 +44,111 @@ pub(crate) async fn stream_response_explicit(
     request: &Value,
     initial_status_detail: String,
     tx: mpsc::Sender<Result<StreamEvent>>,
-    tenant_endpoint: Option<&str>,
+    tenant: Option<TenantHttp<'_>>,
+    video: Option<&video::Turn>,
+    mut persistent_fallback: Option<persistent_reasoning::Fallback>,
 ) -> Result<(), OpenAIStreamFailure> {
+    let mut current = std::borrow::Cow::Borrowed(request);
+    let mut detail = initial_status_detail;
+    let mut repaired_persistent = false;
+    let mut exchange = video
+        .filter(|v| !v.preview)
+        .map(|_| video::Exchange::default());
+    if let Some(turn) = video.filter(|v| v.preview) {
+        emit_status_detail(&tx, video::PREVIEW).await;
+        let Some(rendered) = while_consumer_open(&tx, turn.render_preview(current.to_mut())).await
+        else {
+            return Ok(());
+        };
+        rendered?;
+        detail = video::PREVIEW.to_owned();
+    }
+    loop {
+        let mut round = Round {
+            tenant,
+            repaired_persistent,
+            video: exchange.as_mut(),
+            persistent_fallback: persistent_fallback.as_ref(),
+            persistent_rejection: None,
+        };
+        stream_one(
+            client.clone(),
+            Arc::clone(&credentials),
+            account_label.clone(),
+            &current,
+            detail,
+            tx.clone(),
+            &mut round,
+        )
+        .await?;
+        // Consume permission on the first round even on success. A subsequent
+        // video continuation already has provider output and must not replay.
+        if let (Some(reason), Some(fallback)) =
+            (round.persistent_rejection, persistent_fallback.take())
+        {
+            fallback.apply(current.to_mut());
+            repaired_persistent = true;
+            // The rejected request did not write a cache entry. Replace its
+            // observation with the actual retry, which strips timing items and
+            // changes the tool list. Only this exceptional path needs to rehash.
+            if tenant.is_none()
+                && video.is_none()
+                && let Some(input) = current["input"].as_array()
+            {
+                use jcode_provider_core::fingerprint::stable_hash_json;
+                let wire = jcode_message_types::cache::WireInput {
+                    system: current.get("instructions").map(stable_hash_json),
+                    tools: current.get("tools").map(stable_hash_json),
+                    items: persistent_ws_input_item_hashes(input),
+                };
+                if tx
+                    .send(Ok(StreamEvent::CacheObservation(CacheObservation::Input(
+                        wire,
+                    ))))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            detail = format!("Persistent unavailable: {reason}. Retrying at Max.");
+            continue;
+        }
+        let (Some(turn), Some(state)) = (video, exchange.as_mut()) else {
+            break;
+        };
+        if state.pending.is_none() || tx.is_closed() {
+            break;
+        }
+        emit_status_detail(&tx, "Reading video on the submitting client").await;
+        let Some(result) = while_consumer_open(&tx, state.append(turn, current.to_mut())).await
+        else {
+            break;
+        };
+        result?;
+        detail = "Continuing OpenAI video analysis".into();
+    }
+    Ok(())
+}
+
+struct Round<'a> {
+    tenant: Option<TenantHttp<'a>>,
+    repaired_persistent: bool,
+    video: Option<&'a mut video::Exchange>,
+    persistent_fallback: Option<&'a persistent_reasoning::Fallback>,
+    persistent_rejection: Option<&'static str>,
+}
+
+async fn stream_one(
+    client: Client,
+    credentials: Arc<RwLock<CodexCredentials>>,
+    account_label: Option<String>,
+    request: &Value,
+    initial_status_detail: String,
+    tx: mpsc::Sender<Result<StreamEvent>>,
+    round: &mut Round<'_>,
+) -> Result<(), OpenAIStreamFailure> {
+    let tenant_endpoint = round.tenant.map(|http| http.endpoint);
     let tenant = tenant_endpoint.is_some();
     use jcode_message_types::ConnectionPhase;
     let requested_tier = request
@@ -76,8 +194,13 @@ pub(crate) async fn stream_response_explicit(
             "OpenAI credentials changed before request, retrying"
         )));
     }
-    let mut usage_recorder = (!tenant).then(|| OAuthUsageRecorder::capture(&creds, request));
+    let mut usage_recorder = (!tenant).then(|| UsageRecorder::capture(&creds, request));
     let is_chatgpt_mode = !creds.refresh_token.is_empty() || creds.id_token.is_some();
+    if is_chatgpt_mode && round.video.is_some() {
+        return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
+            "OpenAI account mode changed during a video read. Retry the request."
+        )));
+    }
     let catalog_scope = if tenant {
         String::new()
     } else {
@@ -170,6 +293,14 @@ pub(crate) async fn stream_response_explicit(
         else {
             return Ok(());
         };
+        // A stop can be in a sibling detail field that quota formatting or
+        // request-shape recovery would discard. Never turn it into a retry.
+        if let Some(stop) = jcode_provider_core::recovery::error_body_stop(&body) {
+            return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
+                "{} OpenAI API error {status}: {body}",
+                stop.marker()
+            )));
+        }
         let retry_after =
             retry_after.or_else(|| jcode_provider_core::retry_after::retry_after_body(&body));
         log_openai_stream_lifecycle(
@@ -198,6 +329,16 @@ pub(crate) async fn stream_response_explicit(
                 ),
             ],
         );
+
+        // Never infer replay permission from an SSE error or an outer hosted
+        // error string. This request was rejected before the stream started.
+        if status == StatusCode::BAD_REQUEST
+            && let Some(fallback) = round.persistent_fallback
+            && let Some(reason) = fallback.rejection(&body)
+        {
+            round.persistent_rejection = Some(reason);
+            return Ok(());
+        }
 
         if !tenant
             && let Some(reason) = classify_unavailable_model_error(status, &body)
@@ -258,15 +399,62 @@ pub(crate) async fn stream_response_explicit(
 
         // For rate limits, format structured payloads into a readable message.
         let msg = if status == StatusCode::TOO_MANY_REQUESTS {
-            format_rate_limit_error(&body, retry_after.map(|hint| hint.remaining()))
+            let detail = format_rate_limit_error(&body, retry_after.map(|hint| hint.remaining()));
+            // Formatting a structured response can discard the only evidence
+            // of plan exhaustion (the error code, not the human message).
+            if jcode_provider_core::is_definitive_usage_exhaustion(&body)
+                && !jcode_provider_core::is_definitive_usage_exhaustion(&detail)
+            {
+                format!("Usage exhausted: {detail}")
+            } else {
+                detail
+            }
         } else {
             format!("OpenAI API error {}: {}", status, body)
         };
-        return Err(OpenAIStreamFailure::Other(
-            jcode_provider_core::retry_after::error_with_retry_after(msg, retry_after),
-        ));
+        let reset = if status == StatusCode::TOO_MANY_REQUESTS && is_chatgpt_mode {
+            openai_rate_limit_format::quota_reset_unix_ms(
+                &body,
+                &request_model,
+                chrono::Utc::now().timestamp_millis() as u64,
+            )
+        } else {
+            None
+        };
+        if !tenant && let (Some(reset), Some(label)) = (reset, account_label) {
+            // Make the denial visible to the very next session. Disk locking
+            // and the atomic write belong on the blocking pool.
+            let _ = tokio::task::spawn_blocking(move || {
+                jcode_base::usage::record_openai_quota_denial(&label, reset, stream_started_at);
+            })
+            .await;
+        }
+        let error =
+            jcode_provider_core::retry_after::error_with_provider_timing(msg, retry_after, reset);
+        if tenant
+            && is_chatgpt_mode
+            && matches!(status.as_u16(), 400 | 404 | 422)
+            && crate::tenant::is_chatgpt_plan_model_rejection(&body)
+        {
+            return Err(OpenAIStreamFailure::TenantPlanRejected(error));
+        }
+        return Err(OpenAIStreamFailure::Other(error));
     }
 
+    // A tenant plan retry can accept a different model and then stream text
+    // without an SSE model field. Report the accepted wire model, never a
+    // rejected attempt, before the gateway commits the first output frame.
+    if tenant
+        && is_chatgpt_mode
+        && tx
+            .send(Ok(StreamEvent::ResolvedModel {
+                model: request_model.clone(),
+            }))
+            .await
+            .is_err()
+    {
+        return Ok(());
+    }
     emit_connection_phase(&tx, ConnectionPhase::WaitingForResponse).await;
 
     if tx
@@ -280,7 +468,11 @@ pub(crate) async fn stream_response_explicit(
     }
 
     // Stream the response
-    let mut stream = OpenAIResponsesStream::new(response.bytes_stream());
+    let mut stream = OpenAIResponsesStream::new(response.bytes_stream())
+        .with_persistent_reasoning(persistent_reasoning::enabled(request));
+    if round.video.is_some() {
+        stream.capture_output();
+    }
     let mut saw_message_end = false;
     let mut progress = StreamProgress::new();
 
@@ -338,11 +530,21 @@ pub(crate) async fn stream_response_explicit(
         match result {
             Ok(mut event) => {
                 bind_requested_service_tier(&mut event, &requested_tier);
-                progress.record_event(&event);
                 if matches!(event, StreamEvent::MessageEnd { .. }) {
                     saw_message_end = true;
                 }
-                if let StreamEvent::Error { message, .. } = &event {
+                if let StreamEvent::Error {
+                    message,
+                    retry_after_secs,
+                } = &event
+                {
+                    // An error frame ends the response. Do not wait for EOF
+                    // or turn a terminal failure into a second timeout error.
+                    if jcode_provider_core::recovery::turn_stop(message).is_some() {
+                        return Err(OpenAIStreamFailure::Other(anyhow::Error::msg(
+                            message.clone(),
+                        )));
+                    }
                     if !tenant
                         && let Some(model_name) = request.get("model").and_then(|m| m.as_str())
                     {
@@ -353,33 +555,65 @@ pub(crate) async fn stream_response_explicit(
                         );
                     }
                     if is_retryable_error(&message.to_lowercase()) {
+                        use jcode_provider_core::retry_after::{
+                            RetryAfter, error_with_retry_after,
+                        };
+                        let mut fields = progress.fields();
+                        fields.extend([
+                            ("model", request_model.clone()),
+                            (
+                                "error",
+                                if tenant {
+                                    "<tenant upstream error omitted>".to_owned()
+                                } else {
+                                    message.clone()
+                                },
+                            ),
+                            (
+                                "elapsed_ms",
+                                stream_started_at.elapsed().as_millis().to_string(),
+                            ),
+                        ]);
                         log_openai_stream_lifecycle(
                             jcode_base::logging::LogLevel::Warn,
                             "https_stream_retryable_error",
-                            vec![
-                                ("model", request_model.clone()),
-                                (
-                                    "error",
-                                    if tenant {
-                                        "<tenant upstream error omitted>".to_owned()
-                                    } else {
-                                        message.clone()
-                                    },
-                                ),
-                                (
-                                    "elapsed_ms",
-                                    stream_started_at.elapsed().as_millis().to_string(),
-                                ),
-                            ],
+                            fields,
                         );
-                        return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
-                            "Stream error: {}",
-                            message
+                        // The retry owner needs the same bounded hint as for HTTP failures.
+                        return Err(OpenAIStreamFailure::Other(error_with_retry_after(
+                            format!("Stream error: {message}"),
+                            retry_after_secs
+                                .map(Duration::from_secs)
+                                .map(RetryAfter::from_duration),
                         )));
                     }
+                    drop(tx.send(Ok(event)).await);
+                    return Ok(());
                 }
+                progress.record_event(&event);
                 if let Some(recorder) = &mut usage_recorder {
-                    recorder.observe(&event).await;
+                    recorder.observe_and_send(&event, &tx).await;
+                }
+                if let Some(exchange) = round.video.as_deref_mut() {
+                    exchange.observe(&mut event);
+                    if saw_message_end && exchange.needs_read(stream.take_completed_output()) {
+                        // Internal continuation, not the end of the agent's turn.
+                        break;
+                    }
+                }
+                // Remember the actual negotiation before the consumer can
+                // observe MessageEnd and start the next tool round. An SSE
+                // error, EOF, abandoned request or video read is not success.
+                if saw_message_end
+                    && !tx.is_closed()
+                    && let Some(http) = round.tenant
+                    && (round.repaired_persistent || http.plan_model.is_some())
+                {
+                    let mut accepted = http.fallbacks.write().unwrap_or_else(|p| p.into_inner());
+                    accepted.persistent_at_max |= round.repaired_persistent;
+                    if let Some(model) = http.plan_model {
+                        accepted.plan_model = Some(model);
+                    }
                 }
                 if tx.send(Ok(event)).await.is_err() {
                     // Receiver dropped, stop streaming
@@ -411,7 +645,7 @@ pub(crate) async fn stream_response_explicit(
                         if tenant {
                             "<tenant upstream error omitted>".to_owned()
                         } else {
-                            e.to_string()
+                            format!("{e:#}")
                         },
                     ),
                     (
@@ -426,10 +660,9 @@ pub(crate) async fn stream_response_explicit(
                     "https_stream_error",
                     fields,
                 );
-                return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
-                    "Stream error: {}",
-                    e
-                )));
+                // The SSE parser already attaches "Stream error". Keep its typed
+                // cause for transport classification, retries and tenant redaction.
+                return Err(OpenAIStreamFailure::Other(e));
             }
         }
     }

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use std::io::{self, Write};
 use std::sync::{Arc, OnceLock};
 
 use crate::auth;
@@ -8,7 +7,7 @@ use crate::provider::Provider;
 use crate::provider_catalog::{
     LoginProviderDescriptor, LoginProviderTarget, OpenAiCompatibleProfile,
     apply_openai_compatible_profile_env, force_apply_openai_compatible_profile_env,
-    resolve_login_selection, resolve_openai_compatible_profile,
+    resolve_openai_compatible_profile,
 };
 use crate::tool;
 
@@ -152,6 +151,24 @@ pub enum ProviderChoice {
 }
 
 impl ProviderChoice {
+    /// Qualify a CLI request for MultiProvider, not a standalone transport.
+    /// Profile, account and provider-qualified routes already carry their own
+    /// destination. An OpenRouter `model@seller` is not a bare Copilot ID.
+    pub(super) fn startup_model_spec(&self, model: &str, profile: Option<&str>) -> String {
+        let model = model.trim();
+        if model.contains(':') {
+            return model.to_owned();
+        }
+        if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+            return format!("{profile}:{model}");
+        }
+        match self {
+            Self::Auto => model.to_owned(),
+            Self::Copilot if model.contains('@') => model.to_owned(),
+            _ => format!("{}:{model}", self.as_arg_value()),
+        }
+    }
+
     #[allow(deprecated)]
     pub fn as_arg_value(&self) -> &'static str {
         match self {
@@ -511,66 +528,12 @@ pub fn choice_for_login_provider(provider: LoginProviderDescriptor) -> Option<Pr
         .map(|(choice, _)| *choice)
 }
 
-pub fn prompt_login_provider_selection(
-    providers: &[LoginProviderDescriptor],
-    heading: &str,
-) -> Result<LoginProviderDescriptor> {
-    prompt_login_provider_selection_optional(providers, heading)?.ok_or_else(|| {
-        anyhow::anyhow!("Login skipped. Run `jcode login` when you're ready to authenticate.")
-    })
-}
-
-pub fn prompt_login_provider_selection_optional(
-    providers: &[LoginProviderDescriptor],
-    heading: &str,
-) -> Result<Option<LoginProviderDescriptor>> {
-    let status = auth::AuthStatus::check_fast();
-    eprint!(
-        "{}",
-        render_login_provider_selection_menu(heading, providers, &status)
-    );
-    eprint!(
-        "\nEnter 1-{}, provider name, or Enter=skip: ",
-        providers.len()
-    );
-    io::stderr().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    parse_login_provider_selection_input(&input, providers)
-}
-
-pub fn parse_login_provider_selection_input(
-    input: &str,
-    providers: &[LoginProviderDescriptor],
-) -> Result<Option<LoginProviderDescriptor>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-
-    let normalized = trimmed.to_ascii_lowercase();
-    if matches!(
-        normalized.as_str(),
-        "s" | "skip" | "q" | "quit" | "cancel" | "none"
-    ) {
-        return Ok(None);
-    }
-
-    resolve_login_selection(trimmed, providers)
-        .map(Some)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Invalid choice '{}'. Enter 1-{}, a provider name, or 'skip'.",
-                trimmed,
-                providers.len()
-            )
-        })
-}
-
 #[path = "login_provider_menu.rs"]
 mod login_provider_menu;
-pub use login_provider_menu::render_login_provider_selection_menu;
+pub use login_provider_menu::{
+    parse_login_provider_selection_input, prompt_login_provider_selection,
+    prompt_login_provider_selection_optional, render_login_provider_selection_menu,
+};
 
 struct AutoProviderAvailability {
     auth_status: auth::AuthStatus,
@@ -1249,8 +1212,8 @@ pub fn apply_login_provider_profile_env(provider: LoginProviderDescriptor) {
     }
 }
 
-fn resolved_profile_default_model(profile: OpenAiCompatibleProfile) -> Option<String> {
-    resolve_openai_compatible_profile(profile).default_model
+fn resolved_profile_model_pin(profile: OpenAiCompatibleProfile) -> Option<String> {
+    crate::provider_catalog::profile_model_pin(&resolve_openai_compatible_profile(profile))
 }
 
 pub async fn login_and_bootstrap_provider(
@@ -1271,8 +1234,13 @@ pub async fn login_and_bootstrap_provider(
             Arc::new(provider::MultiProvider::new())
         }
         LoginProviderTarget::Jcode => Arc::new(provider::jcode::JcodeProvider::new()),
-        LoginProviderTarget::Claude | LoginProviderTarget::ClaudeApiKey => {
+        LoginProviderTarget::Claude => {
             disable_subscription_runtime_mode();
+            Arc::new(provider::MultiProvider::new())
+        }
+        LoginProviderTarget::ClaudeApiKey => {
+            disable_subscription_runtime_mode();
+            select_initial_model_provider("claude-api");
             Arc::new(provider::MultiProvider::new())
         }
         LoginProviderTarget::OpenAi => {
@@ -1288,7 +1256,7 @@ pub async fn login_and_bootstrap_provider(
         }
         LoginProviderTarget::OpenAiApiKey => {
             disable_subscription_runtime_mode();
-            select_initial_model_provider("openai");
+            select_initial_model_provider("openai-api");
             Arc::new(provider::MultiProvider::with_preference(true))
         }
         LoginProviderTarget::OpenRouter => {
@@ -1312,15 +1280,12 @@ pub async fn login_and_bootstrap_provider(
         LoginProviderTarget::OpenAiCompatible(profile) => {
             disable_subscription_runtime_mode();
             apply_openai_compatible_profile_env(Some(profile));
-            let multi = provider::MultiProvider::new();
-            let resolved = resolve_openai_compatible_profile(profile);
+            // Activate the endpoint before constructing the router. Replaying a
+            // generated suggestion through set_model would turn it into a pin.
             crate::provider::activation::apply_openai_compatible_runtime(
-                resolved.default_model.clone(),
+                resolved_profile_model_pin(profile),
             )?;
-            if let Some(model) = resolved.default_model.as_deref() {
-                let _ = multi.set_model(model);
-            }
-            Arc::new(multi)
+            Arc::new(provider::MultiProvider::new())
         }
         LoginProviderTarget::Cursor => {
             disable_subscription_runtime_mode();
@@ -1367,7 +1332,7 @@ pub async fn init_provider_for_run(
     model: Option<&str>,
     allow_login_bootstrap: bool,
 ) -> Result<Arc<dyn provider::Provider>> {
-    if let Some(provider) = gateway_provider_if_requested(model)? {
+    if let Some(provider) = gateway_provider_if_requested(choice, model).await? {
         return Ok(provider);
     }
     init_provider_with_model_policy(choice, model, false, allow_login_bootstrap, false, true).await
@@ -1379,7 +1344,7 @@ pub async fn init_provider_for_serve(
     choice: &ProviderChoice,
     model: Option<&str>,
 ) -> Result<Arc<dyn provider::Provider>> {
-    if let Some(provider) = gateway_provider_if_requested(model)? {
+    if let Some(provider) = gateway_provider_if_requested(choice, model).await? {
         return Ok(provider);
     }
     init_provider_with_options(choice, model, true, false, true).await
@@ -1387,7 +1352,8 @@ pub async fn init_provider_for_serve(
 
 /// Check runtime intent before any local provider or saved route is consulted.
 /// A missing grant is a failed cloud bootstrap, never permission to run locally.
-fn gateway_provider_if_requested(
+async fn gateway_provider_if_requested(
+    choice: &ProviderChoice,
     model: Option<&str>,
 ) -> Result<Option<Arc<dyn provider::Provider>>> {
     let grant = match jcode_env::var(crate::serverless_client::SERVERLESS_GRANT_ENV) {
@@ -1412,11 +1378,22 @@ fn gateway_provider_if_requested(
             .is_some_and(|grant| !grant.trim().is_empty()),
         "Serverless runtime requires a gateway grant, refusing local provider initialization"
     );
+    if jcode_env::var(crate::serverless_client::SERVERLESS_PROVIDER_ENV)
+        .is_ok_and(|provider| provider.trim().eq_ignore_ascii_case("worker"))
+    {
+        // Enter below gateway dispatch, leaving the grant and runtime intact.
+        // The local provider owns model selection, but never the agent loop.
+        let local = init_provider_with_model_policy(choice, model, false, false, false, true)
+            .await
+            .context("Failed to initialize local inference for the serverless worker")?;
+        return Ok(Some(Arc::new(
+            crate::serverless_client::ServerlessGatewayProvider::from_env_with_inference(local)?,
+        )));
+    }
     let gateway: Arc<dyn provider::Provider> =
         Arc::new(crate::serverless_client::ServerlessGatewayProvider::from_env()?);
-    if let Some(model) = model.filter(|model| !model.trim().is_empty())
-        && model != gateway.model()
-    {
+    // Even a flag naming the current default changes its intent to a pin.
+    if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
         gateway.set_model(model).with_context(|| format!(
                 "Serverless gateway could not select requested model/account route '{model}'. The saved pins were not replaced and no local provider was initialized."
             ))?;
@@ -1428,7 +1405,7 @@ pub async fn init_provider_quiet(
     choice: &ProviderChoice,
     model: Option<&str>,
 ) -> Result<Arc<dyn provider::Provider>> {
-    if let Some(provider) = gateway_provider_if_requested(model)? {
+    if let Some(provider) = gateway_provider_if_requested(choice, model).await? {
         return Ok(provider);
     }
     init_provider_with_options(choice, model, false, true, false).await
@@ -1479,7 +1456,7 @@ async fn init_provider_with_model_policy(
     // OpenRouter/OpenAI-compatible factory) and their model-picker routes.
     super::startup::register_external_provider_runtimes();
 
-    let model = model.or_else(|| env_model_for_choice(choice));
+    let mut model = model.or_else(|| env_model_for_choice(choice));
 
     if let Ok(profile_name) = jcode_env::var("JCODE_PROVIDER_PROFILE_NAME")
         && !profile_name.trim().is_empty()
@@ -1503,6 +1480,14 @@ async fn init_provider_with_model_policy(
             output::stderr_info(message);
         }
     };
+    let report_model = |name: &str, result: Result<()>| -> Result<()> {
+        match result {
+            Ok(()) => init_notice(&format!("Using model: {name}")),
+            Err(err) if strict_model => anyhow::bail!("Failed to select model '{name}': {err}"),
+            Err(err) => init_notice(&format!("Warning: failed to set model '{name}': {err}")),
+        }
+        Ok(())
+    };
 
     let provider: Arc<dyn provider::Provider> = match choice {
         ProviderChoice::Jcode => {
@@ -1520,7 +1505,7 @@ async fn init_provider_with_model_policy(
             disable_subscription_runtime_mode();
             ensure_external_api_key_auth_allowed_for_explicit_choice("ANTHROPIC_API_KEY")?;
             init_notice("Using Anthropic API key as the initial provider (use /model to switch)");
-            select_initial_model_provider("claude");
+            select_initial_model_provider("claude-api");
             Arc::new(provider::MultiProvider::with_preference_fast(false))
         }
         ProviderChoice::Openai => {
@@ -1534,7 +1519,7 @@ async fn init_provider_with_model_policy(
             disable_subscription_runtime_mode();
             ensure_external_api_key_auth_allowed_for_explicit_choice("OPENAI_API_KEY")?;
             init_notice("Using OpenAI API key as the initial provider (use /model to switch)");
-            select_initial_model_provider("openai");
+            select_initial_model_provider("openai-api");
             Arc::new(provider::MultiProvider::with_preference_fast(true))
         }
         ProviderChoice::Cursor => {
@@ -1791,12 +1776,17 @@ async fn init_provider_with_model_policy(
             }
 
             if availability.has_any_provider() {
-                let multi = provider::MultiProvider::from_auth_status(availability.auth_status);
+                let mut multi = provider::MultiProvider::from_auth_status(availability.auth_status);
                 init_notice(&format!(
                     "Using {} (use /model to switch models)",
                     multi.name()
                 ));
                 crate::env::set_var("JCODE_ACTIVE_PROVIDER", multi.name().to_lowercase());
+                // Auto chooses the login. An explicit CLI model is still a pin
+                // when this template forks for the first or a later client.
+                if let Some(spec) = model.take() {
+                    report_model(spec, multi.set_initial_model(spec))?;
+                }
                 Arc::new(multi)
             } else {
                 let non_interactive = jcode_env::var("JCODE_NON_INTERACTIVE").is_ok();
@@ -1813,13 +1803,9 @@ async fn init_provider_with_model_policy(
                     let multi = provider::MultiProvider::from_auth_status(availability.auth_status);
                     crate::env::set_var("JCODE_ACTIVE_PROVIDER", multi.name().to_lowercase());
                     Arc::new(multi)
-                } else if non_interactive {
+                } else if non_interactive || !allow_login_bootstrap {
                     anyhow::bail!(
-                        "No credentials configured. Run 'jcode login' or set ANTHROPIC_API_KEY to authenticate."
-                    );
-                } else if !allow_login_bootstrap {
-                    anyhow::bail!(
-                        "No credentials configured for provider auto-detection; automatic login/bootstrap is disabled during validation."
+                        "No credentials configured for provider auto-detection. Run `jcode login` or use `/login` in Jcode to connect a model provider, then try again."
                     );
                 } else {
                     let provider_desc = prompt_login_provider_selection(
@@ -1845,7 +1831,7 @@ async fn init_provider_with_model_policy(
         && jcode_env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_none()
         && model.is_none()
         && let Some(profile) = profile_for_choice(choice)
-        && let Some(default_model) = resolved_profile_default_model(profile)
+        && let Some(default_model) = resolved_profile_model_pin(profile)
         && provider.set_model(&default_model).is_ok()
     {
         let resolved = resolve_openai_compatible_profile(profile);
@@ -1856,17 +1842,15 @@ async fn init_provider_with_model_policy(
     }
 
     if let Some(model_name) = model {
-        if let Err(e) = provider.set_model(model_name) {
-            if strict_model {
-                anyhow::bail!("Failed to select model '{model_name}': {e}");
-            }
-            init_notice(&format!(
-                "Warning: failed to set model '{}': {}",
-                model_name, e
-            ));
-        } else {
-            init_notice(&format!("Using model: {}", model_name));
-        }
+        // These proxies run through MultiProvider, and their model IDs can
+        // look exactly like native Claude or GPT IDs. Match the running
+        // client's provider-qualified request instead of guessing a login.
+        let proxy_spec = matches!(choice, ProviderChoice::Copilot | ProviderChoice::Openrouter)
+            .then(|| choice.startup_model_spec(model_name, None));
+        report_model(
+            model_name,
+            provider.set_model(proxy_spec.as_deref().unwrap_or(model_name)),
+        )?;
     }
 
     Ok(provider)

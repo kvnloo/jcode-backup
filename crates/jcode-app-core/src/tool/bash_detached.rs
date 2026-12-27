@@ -11,10 +11,10 @@ pub(super) fn build_detached_shell_wrapper(command: &str) -> StdCommand {
         .env("JCODE_RELOAD_DETACH_COMMAND", command)
         .envs(NON_INTERACTIVE_ENV.iter().copied())
         .env_remove("SSH_ASKPASS");
+    jcode_env::apply(&mut cmd);
     if let Some(dir) = tool_scratch_dir() {
         cmd.env("TMPDIR", &dir).env("JCODE_SCRATCH_DIR", dir);
     }
-    jcode_env::apply(&mut cmd);
     cmd
 }
 

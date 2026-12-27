@@ -10,6 +10,7 @@ mod browser;
 mod calendar;
 mod codemode;
 mod communicate;
+pub(crate) use communicate::CommunicateTool;
 #[cfg(target_os = "macos")]
 mod computer;
 mod config_edit_notice;
@@ -18,7 +19,7 @@ mod debug_socket;
 mod desktop_selfdev;
 mod edit;
 mod edit_stats;
-mod feedback;
+pub(crate) mod feedback;
 mod file_diff;
 pub(crate) mod file_lock;
 mod gmail;
@@ -26,6 +27,7 @@ pub(crate) mod handoff;
 pub(crate) use handoff::{BACKGROUND_WAIT_GUIDANCE, background_delivery_notice};
 // The initiative tool is intentionally unregistered (4928a1c92) but kept for re-enable.
 pub mod applet;
+pub(crate) mod clock;
 #[allow(dead_code)]
 mod goal;
 pub mod inflight;
@@ -33,6 +35,7 @@ mod jcode_docs;
 pub(crate) mod load_tools;
 pub use jcode_docs::{BundledDocs, bundled_docs, register_bundled_docs};
 pub mod env;
+pub(crate) mod inline_html;
 pub mod mcp;
 mod mcp_registration;
 mod memory;
@@ -63,14 +66,22 @@ use crate::provider::Provider;
 use crate::skill::SkillRegistry;
 use anyhow::Result;
 use jcode_message_types::ToolDefinition;
+use jcode_serverless::gateway::ToolScope;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Subcalls in a batch run on the foreground task. Script hosts must capture
+// this observer explicitly. Never propagate the gateway's full task locals.
+pub(crate) type ReceiptReporter = Arc<dyn Fn(&anyhow::Error) + Send + Sync>;
+tokio::task_local! {
+    pub(crate) static FOREGROUND_RECEIPTS: Option<ReceiptReporter>;
+}
+
 #[path = "name_policy.rs"]
 mod name_policy;
-pub(crate) use name_policy::tool_name_is_allowed;
+pub(crate) use name_policy::{hosted_tool_scope, tool_name_is_allowed};
 /// The unified schema may be exposed for a restricted MCP allowlist. That
 /// must not grant management privileges or bypass a disabled legacy surface.
 fn ensure_mcp_action_allowed(session_id: &str, surface: &str) -> Result<()> {
@@ -219,6 +230,32 @@ pub(crate) fn creation_allows(session_id: &str, name: &str) -> bool {
         .is_none_or(|names| names.contains(name) && !sdk::custom(session_id, name))
 }
 
+/// A worker may narrow its parent policy, never widen it.
+pub(crate) fn restrict_swarm_child(parent: &str, child: &str) -> Result<()> {
+    let Some(source) = session_tool_policy(parent) else {
+        return Ok(());
+    };
+    let mut map = SESSION_TOOL_POLICIES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let dest = map
+        .get_mut(child)
+        .ok_or_else(|| anyhow::anyhow!("missing worker policy"))?;
+    dest.disabled_tools.extend(source.disabled_tools);
+    for limit in [source.allowed_tools, source.creation_ceiling]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(allowed) = &mut dest.allowed_tools {
+            allowed.retain(|name| limit.contains(name));
+        } else {
+            dest.allowed_tools = Some(limit);
+        }
+    }
+    dest.creation_ceiling = dest.allowed_tools.clone();
+    Ok(())
+}
+
 fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
     let mut policy = SESSION_TOOL_POLICIES
         .read()
@@ -286,77 +323,11 @@ pub(crate) fn session_mcp_alias_is_allowed(
         && !tool_name_is_disabled(&policy.disabled_tools, legacy_name)
 }
 
-/// Whether a tool call opted in to receiving an oversized (truncated) result.
-///
-/// Read straight off the raw input rather than each tool's typed args, so every
-/// tool honors the flag without having to declare it. Tools deserialize their
-/// own args with `#[serde(default)]` fields and ignore unknown keys, so an extra
-/// key here is inert for the tool itself.
-///
-/// Only a real JSON `true` counts. A string `"true"` is also accepted because
-/// models routinely stringify booleans, but anything else (including `1`) is
-/// treated as absent: accidentally spending the remaining context window should
-/// take an unambiguous yes.
-fn accepts_large_output(input: &Value) -> bool {
-    // The key is not in any schema (that would cost tokens on every request);
-    // the refusal message names it.
-    match input.get(jcode_tool_core::ACCEPT_LARGE_OUTPUT_KEY) {
-        Some(Value::Bool(accepted)) => *accepted,
-        Some(Value::String(raw)) => raw.trim().eq_ignore_ascii_case("true"),
-        _ => false,
-    }
-}
-
-/// Leading text of the message that replaces a withheld result.
-const OUTPUT_WITHHELD_MARKER: &str = "⚠️ OUTPUT WITHHELD";
-
-/// The call each session most recently had withheld, so repeating it accepts
-/// the cost.
-///
-/// Strict-schema providers cannot send a key the schema does not declare, so
-/// the flag alone would leave them with no way to opt in. An immediate,
-/// identical repeat is an equally unambiguous yes and needs no schema.
-static WITHHELD_CALLS: LazyLock<StdRwLock<HashMap<String, Vec<u64>>>> =
-    LazyLock::new(|| StdRwLock::new(HashMap::new()));
-
-/// Withheld calls remembered per session. A batch can have several sub-calls
-/// withheld at once, so one slot is not enough.
-const WITHHELD_CALLS_PER_SESSION: usize = 8;
-
-/// True when this call repeats one that was withheld for the session. The
-/// record is consumed, so each refusal buys exactly one accepted repeat.
-fn take_repeated_withheld_call(session_id: &str, key: u64) -> bool {
-    let mut calls = WITHHELD_CALLS
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(keys) = calls.get_mut(session_id) else {
-        return false;
-    };
-    let Some(position) = keys.iter().position(|seen| *seen == key) else {
-        return false;
-    };
-    keys.remove(position);
-    if keys.is_empty() {
-        calls.remove(session_id);
-    }
-    true
-}
-
-fn remember_withheld_call(session_id: &str, key: u64) {
-    let mut calls = WITHHELD_CALLS
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Bound the map so abandoned sessions cannot grow it without limit.
-    if calls.len() >= 4096 && !calls.contains_key(session_id) {
-        calls.clear();
-    }
-    let keys = calls.entry(session_id.to_string()).or_default();
-    keys.retain(|seen| *seen != key);
-    if keys.len() >= WITHHELD_CALLS_PER_SESSION {
-        keys.remove(0);
-    }
-    keys.push(key);
-}
+mod large_output;
+use large_output::{
+    OUTPUT_WITHHELD_MARKER, accepts_large_output, remember_withheld_call,
+    take_repeated_withheld_call,
+};
 
 /// Aliases are surface-dependent, but policy follows original identities for
 /// the lifetime of the registry, including aliases retired after a reconnect.
@@ -372,6 +343,8 @@ struct McpPolicyIndex {
 /// message history tracking. Tools and skills are shared via Arc.
 pub struct Registry {
     tools: Arc<RwLock<HashMap<String, Arc<dyn Tool>>>>,
+    // Independent of session policy: detached calls can outlive their Agent.
+    turn_scope: Option<Arc<ToolScope>>,
     mcp_policy: Arc<StdRwLock<McpPolicyIndex>>,
     skills: Arc<RwLock<SkillRegistry>>,
     compaction: Arc<RwLock<CompactionManager>>,
@@ -384,6 +357,7 @@ pub struct Registry {
 #[derive(Clone)]
 pub(super) struct WeakRegistry {
     tools: std::sync::Weak<RwLock<HashMap<String, Arc<dyn Tool>>>>,
+    turn_scope: Option<Arc<ToolScope>>,
     mcp_policy: Arc<StdRwLock<McpPolicyIndex>>,
     skills: Arc<RwLock<SkillRegistry>>,
     compaction: Arc<RwLock<CompactionManager>>,
@@ -393,6 +367,7 @@ impl WeakRegistry {
     pub(super) fn upgrade(&self) -> Option<Registry> {
         Some(Registry {
             tools: self.tools.upgrade()?,
+            turn_scope: self.turn_scope.clone(),
             mcp_policy: Arc::clone(&self.mcp_policy),
             skills: Arc::clone(&self.skills),
             compaction: Arc::clone(&self.compaction),
@@ -404,6 +379,7 @@ impl Clone for Registry {
     fn clone(&self) -> Self {
         Self {
             tools: self.tools.clone(),
+            turn_scope: self.turn_scope.clone(),
             mcp_policy: Arc::clone(&self.mcp_policy),
             skills: self.skills.clone(),
             // Each clone gets a fresh CompactionManager to prevent parallel
@@ -442,6 +418,7 @@ impl Registry {
     fn downgrade(&self) -> WeakRegistry {
         WeakRegistry {
             tools: Arc::downgrade(&self.tools),
+            turn_scope: self.turn_scope.clone(),
             mcp_policy: Arc::clone(&self.mcp_policy),
             skills: Arc::clone(&self.skills),
             compaction: Arc::clone(&self.compaction),
@@ -477,6 +454,7 @@ impl Registry {
     pub fn empty() -> Self {
         Self {
             tools: Arc::new(RwLock::new(HashMap::new())),
+            turn_scope: None,
             mcp_policy: Arc::default(),
             skills: Arc::new(RwLock::new(SkillRegistry::default())),
             compaction: Arc::new(RwLock::new(CompactionManager::new())),
@@ -573,6 +551,7 @@ impl Registry {
                 "calendar",
                 calendar::CalendarTool::new,
             );
+            Self::insert_tool_timed(&mut m, &mut timings, "clock", || clock::Clock);
             Self::insert_tool_timed(&mut m, &mut timings, "schedule", ambient::ScheduleTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "selfdev", selfdev::SelfDevTool::new);
             Self::insert_tool_timed(
@@ -610,7 +589,14 @@ impl Registry {
         tools
     }
 
-    pub async fn new(_provider: Arc<dyn Provider>) -> Self {
+    pub async fn new(provider: Arc<dyn Provider>) -> Self {
+        Self::new_with_turn_scope(provider, None).await
+    }
+
+    pub(crate) async fn new_with_turn_scope(
+        _provider: Arc<dyn Provider>,
+        turn_scope: Option<Arc<ToolScope>>,
+    ) -> Self {
         let start = std::time::Instant::now();
         let skills_start = std::time::Instant::now();
         let skills = Self::shared_skills_registry();
@@ -621,6 +607,7 @@ impl Registry {
         let registry_struct_start = std::time::Instant::now();
         let registry = Self {
             tools: Arc::new(RwLock::new(HashMap::new())),
+            turn_scope,
             mcp_policy: Arc::default(),
             skills: skills.clone(),
             compaction: compaction.clone(),
@@ -678,6 +665,7 @@ impl Registry {
         let tools = self.tools.read().await;
         let mut defs: Vec<ToolDefinition> = tools
             .iter()
+            .filter(|(name, _)| self.turn_allows(name))
             .filter(|(_, tool)| tool.model_visible())
             .filter(|(name, _)| allowed_tools.is_none_or(|set| self.tool_is_allowed(set, name)))
             .map(|(name, tool)| {
@@ -824,9 +812,11 @@ impl Registry {
         // tool-output repair paths do not mistake a slow tool for an
         // interrupted one and inject a duplicate synthetic result. See
         // `tool::inflight`.
-        let _in_flight = inflight::mark_tool_in_flight(&ctx.tool_call_id);
+        let _in_flight = inflight::mark_tool_in_flight(&ctx.session_id, &ctx.tool_call_id);
         let tools = self.tools.read().await;
         let resolved_name = Self::resolve_tool_name_for_session(&ctx.session_id, name);
+        self.check_turn_scope(resolved_name)?;
+        remote_exec::sandbox::check(&ctx.session_id, resolved_name)?;
         let is_custom = sdk::custom(&ctx.session_id, resolved_name);
         anyhow::ensure!(
             creation_allows(&ctx.session_id, resolved_name),
@@ -881,13 +871,19 @@ impl Registry {
         }
         let tool: Arc<dyn Tool> = if is_custom {
             Arc::new(sdk::CallbackTool(resolved_name.into()))
+        } else if resolved_name == inline_html::NAME && inline_html::enabled(&ctx.session_id) {
+            Arc::new(inline_html::InlineHtml)
         } else {
             match tools.get(resolved_name) {
                 Some(tool) => tool.clone(),
                 None => {
                     // List available tools so the model can recover instead of
                     // spiraling through hallucinated names like "ToolSearch" (#104).
-                    let mut available: Vec<&str> = tools.keys().map(|k| k.as_str()).collect();
+                    let mut available: Vec<&str> = tools
+                        .keys()
+                        .filter(|k| self.turn_allows(k))
+                        .map(|k| k.as_str())
+                        .collect();
                     available.sort_unstable();
                     let suggestions = Self::closest_tool_names(name, &available);
                     let mut msg = format!("Unknown tool: {name}.");
@@ -961,6 +957,16 @@ impl Registry {
         } else {
             tool.execute(input.clone(), ctx.clone()).await
         };
+        // A compound caller may still be draining siblings when Stop arrives.
+        if let Err(error) = &result
+            && error.is::<remote_exec::UnknownToolOutcome>()
+        {
+            let _ = FOREGROUND_RECEIPTS.try_with(|report| {
+                if let Some(report) = report {
+                    report(error);
+                }
+            });
+        }
         let latency_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         crate::telemetry::record_tool_execution(resolved_name, &input, result.is_ok(), latency_ms);
@@ -974,7 +980,7 @@ impl Registry {
                 fields.push(("elapsed_ms".to_string(), latency_ms.to_string()));
                 fields.push(("error".to_string(), crate::util::format_error_chain(&error)));
                 crate::logging::event_warn("TOOL_LIFECYCLE", fields);
-                if gate_context.is_empty() {
+                if gate_context.is_empty() || error.is::<remote_exec::UnknownToolOutcome>() {
                     return Err(error);
                 }
                 return Err(anyhow::anyhow!(

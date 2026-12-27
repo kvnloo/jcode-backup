@@ -369,18 +369,23 @@ async fn manual_background_and_shutdown_do_not_wait_for_budget() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[cfg(unix)]
+#[tokio::test]
 async fn handoff_preserves_shell_delivery_and_ignores_other_tools_flags() {
     for (name, input, expected) in [
-        ("bash", serde_json::json!({}), (true, true)),
+        (
+            "bash",
+            serde_json::json!({"command": "sleep 30"}),
+            (true, true),
+        ),
         (
             "functions.shell",
-            serde_json::json!({"wake": false}),
+            serde_json::json!({"command": "sleep 30", "wake": false}),
             (true, false),
         ),
         (
             "Bash",
-            serde_json::json!({"notify": false, "wake": null}),
+            serde_json::json!({"command": "sleep 30", "notify": false, "wake": null}),
             (false, false),
         ),
         (
@@ -395,12 +400,14 @@ async fn handoff_preserves_shell_delivery_and_ignores_other_tools_flags() {
         ),
     ] {
         let registry = Registry::empty();
-        registry
-            .register(
-                Registry::resolve_tool_name(name).into(),
-                Arc::new(WaitProbe),
-            )
-            .await;
+        let resolved = Registry::resolve_tool_name(name);
+        // Bash promotes its own process, so only the real tool can answer.
+        let tool: Arc<dyn crate::tool::Tool> = if resolved == "bash" {
+            Arc::new(crate::tool::bash::BashTool::new())
+        } else {
+            Arc::new(WaitProbe)
+        };
+        registry.register(resolved.into(), tool).await;
         let ctx = ToolContext {
             session_id: format!("handoff-delivery-{name}"),
             message_id: "message".into(),
@@ -980,6 +987,101 @@ fn interleave(source: SoftInterruptSource) -> SoftInterruptMessage {
         source,
         client_id: Some("asap-1".into()),
     }
+}
+
+#[cfg(unix)]
+async fn check_bash_handoff(explicit: bool, persist: bool) {
+    let registry = Registry::empty();
+    registry
+        .register("bash".into(), Arc::new(crate::tool::bash::BashTool::new()))
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext {
+        session_id: format!("bash-handoff-{}", uuid::Uuid::new_v4()),
+        message_id: "message".into(),
+        tool_call_id: "command".into(),
+        working_dir: Some(dir.path().to_owned()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: persist.then(InterruptSignal::new),
+        execution_mode: ToolExecutionMode::AgentTurn,
+    };
+    let queue = SoftInterruptQueue::default();
+    if explicit {
+        queue
+            .lock()
+            .unwrap()
+            .push(interleave(SoftInterruptSource::User));
+    }
+    // The command outlives both the agent budget and Bash's foreground timeout.
+    // An explicit background timeout would be a hard limit, so omit it there.
+    let input = serde_json::json!({
+        "command": "echo once >> launches; sleep 0.35; echo original-output; (exit 7)",
+        "intent": "Check a local command",
+        "run_in_background": explicit,
+        "timeout": (!explicit).then_some(100),
+        "wake": true,
+    });
+    let result = execute_with_background_budget(
+        registry,
+        if explicit { "functions.Bash" } else { "bash" }.into(),
+        input,
+        ctx,
+        queue.clone(),
+        Duration::from_millis(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(has_user_prompt(&queue), explicit);
+    let metadata = result.metadata.expect("Bash returned its own task");
+    let id = metadata["task_id"].as_str().unwrap();
+    let manager = crate::background::global();
+    let saved = manager
+        .wait(id, Duration::from_secs(10), false)
+        .await
+        .unwrap()
+        .task;
+    let output = manager.output(id).await.unwrap();
+    let _ = std::fs::remove_file(manager.output_path_for(id));
+    let _ = std::fs::remove_file(manager.status_path_for(id));
+    assert!(result.output.contains(id));
+    if !explicit {
+        assert!(result.output.contains("automatically after 0.005 seconds"));
+    }
+    assert_eq!(saved.detached, persist);
+    assert_eq!(saved.exit_code, Some(7), "{saved:?}: {output}");
+    assert!(!saved.outcome_unknown() && saved.wake && saved.notify);
+    assert!(output.contains("original-output"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("launches")).unwrap(),
+        "once\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_prompt_keeps_explicit_bash_handoff() {
+    check_bash_handoff(true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_budget_keeps_bash_handoff_past_its_timeout() {
+    for persist in [false, true] {
+        check_bash_handoff(false, persist).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_still_bounds_an_in_flight_bash_handoff() {
+    let shutdown = InterruptSignal::new();
+    let mut work = ToolHandle::new(tokio::spawn(std::future::pending()));
+    let wait = join_bash_handoff(&mut work, &shutdown);
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    shutdown.fire();
+    let start = tokio::time::Instant::now();
+    assert!(wait.await.is_none());
+    assert_eq!(start.elapsed(), Duration::from_millis(750));
 }
 
 // Not a paused clock: adoption waits on the shared manager's locks, held by

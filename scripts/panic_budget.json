@@ -1,5 +1,5 @@
 {
-  "total": 202,
+  "total": 201,
   "tracked_files": {
     "crates/jcode-app-core/examples/tool_projection_probe.rs": 1,
     "crates/jcode-app-core/src/agent/provider.rs": 1,
@@ -56,7 +56,6 @@
     "crates/jcode-tui/src/tui/app/auth_remote/onboarding.rs": 1,
     "crates/jcode-tui/src/tui/app/auth_remote/picker.rs": 1,
     "crates/jcode-tui/src/tui/app/commands_cloud.rs": 2,
-    "crates/jcode-tui/src/tui/app/model_context_fallback_recovery.rs": 1,
     "crates/jcode-tui/src/tui/app/remote/session_persistence.rs": 6,
     "crates/jcode-tui/src/tui/app/usage_reset.rs": 1,
     "crates/jcode-tui/src/tui/ui_header/account_router.rs": 1,

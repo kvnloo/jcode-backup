@@ -1068,9 +1068,14 @@ impl BackgroundTaskManager {
 
     /// Get status of a specific task
     pub async fn status(&self, task_id: &str) -> Option<TaskStatusFile> {
-        let mut _status_guard = Some(Arc::new(self.progress_updates.clone().lock_owned().await));
         let status_path = self.status_path_for(task_id);
-        let status = self.read_status_file(&status_path).await?;
+        let mut status = self.read_status_file(&status_path).await?;
+        let mut _status_guard = None;
+        // Lock only to finalize: a suspended writer in the caller's own task may hold it.
+        if status.status == BackgroundTaskStatus::Running && status.detached {
+            _status_guard = Some(Arc::new(self.progress_updates.clone().lock_owned().await));
+            status = self.read_status_file(&status_path).await?;
+        }
         let status = self
             .finalize_detached_status_if_needed(status, &status_path, &mut _status_guard)
             .await;

@@ -29,6 +29,8 @@ pub use macos::*;
 pub mod macos_frameworks;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+pub mod windows_job;
 
 #[cfg(unix)]
 mod cargo_gate;

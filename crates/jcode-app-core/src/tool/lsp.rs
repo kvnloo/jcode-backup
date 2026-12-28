@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     time::timeout,
 };
 
@@ -82,7 +82,7 @@ fn expand_string_with_data(
             "CLAUDE_PROJECT_DIR" | "JCODE_PROJECT_DIR" | "workspaceFolder" => {
                 workspace.to_string_lossy().into_owned()
             }
-            _ => match std::env::var(name) {
+            _ => match jcode_env::var(name) {
                 Ok(value) => value,
                 Err(_) if preserve_missing => format!("${{{name}}}"),
                 Err(error) => {
@@ -388,12 +388,12 @@ struct Client {
 }
 impl Client {
     fn spawn(server: &PluginServer, workspace: &Path) -> Result<Self> {
-        let mut command = Command::new(&server.config.command);
+        let mut command = jcode_env::tokio_command(&server.config.command);
         // Relative executable paths are rooted at the plugin, bare commands use PATH.
         if Path::new(&server.config.command).components().count() > 1
             && !Path::new(&server.config.command).is_absolute()
         {
-            command = Command::new(server.root.join(&server.config.command));
+            command = jcode_env::tokio_command(server.root.join(&server.config.command));
         }
         #[cfg(unix)]
         command.process_group(0);

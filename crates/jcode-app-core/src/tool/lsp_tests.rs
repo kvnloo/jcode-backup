@@ -35,7 +35,7 @@ async fn plugin_lsp_data_is_pure_until_spawn_and_persists_across_cache_update() 
     let _restore = Restore(
         ["JCODE_HOME", "CLAUDE_PLUGIN_DATA"]
             .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
+            .map(|key| (key, jcode_env::var_os(key)))
             .collect(),
     );
     let home = tempfile::tempdir().unwrap();
@@ -102,7 +102,7 @@ async fn plugin_lsp_data_is_pure_until_spawn_and_persists_across_cache_update() 
         );
         client.shutdown().await;
         assert_eq!(
-            std::env::var("CLAUDE_PLUGIN_DATA").unwrap(),
+            jcode_env::var("CLAUDE_PLUGIN_DATA").unwrap(),
             "/spoofed-parent-data"
         );
     }
@@ -498,7 +498,7 @@ async fn installed_plugin_runs_through_registry_and_respects_project_disablement
     }
     use jcode_base::plugin::{PluginManager, PluginScope};
     let _guard = crate::storage::lock_test_env();
-    let _restore = Restore(vec![("JCODE_HOME", std::env::var_os("JCODE_HOME"))]);
+    let _restore = Restore(vec![("JCODE_HOME", jcode_env::var_os("JCODE_HOME"))]);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let project = temp.path().join("project");

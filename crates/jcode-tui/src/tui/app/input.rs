@@ -236,7 +236,7 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
     } else if let Some(url) = super::extract_image_url(&text) {
         crate::logging::info(&format!("Downloading image from pasted URL: {}", url));
         app.set_status_notice("Downloading image...");
-        let session_id = active_clipboard_session_id(app);
+        let session_id = begin_clipboard_paste(app);
         spawn_blocking_or_thread(move || {
             let content = download_image_url_content(&url).unwrap_or_else(|| {
                 ClipboardPasteContent::Error("Failed to download image".to_string())
@@ -392,6 +392,13 @@ impl App {
         &mut self,
         result: ClipboardPasteCompleted,
     ) -> bool {
+        if let Some(index) = self
+            .pending_clipboard_pastes
+            .iter()
+            .position(|id| id == &result.session_id)
+        {
+            self.pending_clipboard_pastes.swap_remove(index);
+        }
         // An unassigned client has no server ID yet. Its private startup
         // target stays valid across the first attach, not a session switch.
         let startup = self.is_remote

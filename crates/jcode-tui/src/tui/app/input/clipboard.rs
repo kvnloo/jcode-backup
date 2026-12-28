@@ -32,8 +32,14 @@ pub(super) fn publish_clipboard_result(
     }));
 }
 
-fn spawn_clipboard_paste(app: &App, kind: ClipboardPasteKind) {
+pub(super) fn begin_clipboard_paste(app: &mut App) -> String {
     let session_id = active_clipboard_session_id(app);
+    app.pending_clipboard_pastes.push(session_id.clone());
+    session_id
+}
+
+fn spawn_clipboard_paste(app: &mut App, kind: ClipboardPasteKind) {
+    let session_id = begin_clipboard_paste(app);
     spawn_blocking_or_thread(move || {
         let started = std::time::Instant::now();
         let content = read_clipboard_for_paste(&kind);

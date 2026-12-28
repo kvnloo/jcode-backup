@@ -1,7 +1,7 @@
 {
-  "total": 3996,
+  "total": 3995,
   "totals_by_pattern": {
-    "dot_ok": 1732,
+    "dot_ok": 1731,
     "let_underscore": 1303,
     "unwrap_or_default": 961
   },
@@ -2760,11 +2760,6 @@
       "dot_ok": 2,
       "let_underscore": 0,
       "unwrap_or_default": 1
-    },
-    "crates/jcode-tui/src/tui/app/replay.rs": {
-      "dot_ok": 1,
-      "let_underscore": 0,
-      "unwrap_or_default": 0
     },
     "crates/jcode-tui/src/tui/app/runtime_memory.rs": {
       "dot_ok": 0,

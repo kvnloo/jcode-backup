@@ -592,13 +592,11 @@ async fn busy_effort_socket_requests_apply_in_wire_order_and_keep_ping_responsiv
     let sessions: SessionAgents =
         Arc::new(crate::server::SessionManager::from_agents(HashMap::new()));
     let (server, client) = crate::transport::Stream::pair().unwrap();
-    let (global_events, _) = broadcast::channel(8);
     let (debug_responses, _) = broadcast::channel(8);
     let (swarm_events, _) = broadcast::channel(8);
     let server_task = tokio::spawn(handle_client(
         server,
         sessions.clone(),
-        global_events,
         Arc::new(provider.clone()),
         Arc::new(RwLock::new(false)),
         Arc::new(RwLock::new(String::new())),

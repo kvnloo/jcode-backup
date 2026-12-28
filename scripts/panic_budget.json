@@ -1,10 +1,9 @@
 {
-  "total": 202,
+  "total": 201,
   "tracked_files": {
     "crates/jcode-app-core/examples/tool_projection_probe.rs": 1,
     "crates/jcode-app-core/src/agent/provider.rs": 1,
     "crates/jcode-app-core/src/screen_context.rs": 1,
-    "crates/jcode-app-core/src/server/client_processing.rs": 2,
     "crates/jcode-app-core/src/server/mobile_local.rs": 1,
     "crates/jcode-app-core/src/server/transport_events.rs": 1,
     "crates/jcode-app-core/src/serverless_runtime/sandbox/env.rs": 1,
@@ -24,7 +23,6 @@
     "crates/jcode-base/src/hooks.rs": 2,
     "crates/jcode-base/src/mcp/manager.rs": 2,
     "crates/jcode-base/src/memory_jev.rs": 1,
-    "crates/jcode-base/src/provider/models.rs": 1,
     "crates/jcode-base/src/subscription_notice.rs": 1,
     "crates/jcode-base/src/voice_intent.rs": 5,
     "crates/jcode-harness-api-server/src/translate.rs": 2,
@@ -60,7 +58,7 @@
     "crates/jcode-tui/src/tui/app/remote/session_persistence.rs": 6,
     "crates/jcode-tui/src/tui/app/usage_reset.rs": 1,
     "crates/jcode-tui/src/tui/ui_header/account_router.rs": 1,
-    "crates/jcode-tui/src/tui/ui_inline_interactive.rs": 1,
+    "crates/jcode-tui/src/tui/ui_inline_interactive.rs": 2,
     "crates/jcode-voice/src/speech.rs": 1,
     "src/bin/memory_recall_bench.rs": 14,
     "src/cli/args.rs": 2,
@@ -78,7 +76,8 @@
     "crates/jcode-app-core/src/tool/remote_exec/mobile_device.rs": 1,
     "crates/jcode-serverless/src/gateway/github.rs": 1,
     "crates/jcode-serverless/src/gateway/continuity/observe.rs": 6,
-    "crates/jcode-app-core/src/tool/remote_exec/worker/share_laptop.rs": 1
+    "crates/jcode-app-core/src/tool/remote_exec/worker/share_laptop.rs": 1,
+    "crates/jcode-tui/src/tui/app/inline_interactive/target.rs": 1
   },
   "version": 1
 }

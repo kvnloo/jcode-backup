@@ -66,7 +66,13 @@ impl BackgroundTaskManager {
             let was_running = prior_status
                 .as_ref()
                 .is_none_or(|status| status.status == BackgroundTaskStatus::Running);
-            let error = "Interrupted by server reload: the owning server process was replaced before the task finished".to_string();
+            let remote_bash = is_hosted_bash(&task.tool_name, &task.session_id);
+            let wake_flag = wake_flag && !remote_bash;
+            let error = if remote_bash {
+                lost_bash_receipt("The gateway reloaded before receiving the command result.")
+            } else {
+                "Interrupted by server reload: the owning server process was replaced before the task finished".to_string()
+            };
             let mut final_status = match prior_status {
                 Some(status) if status.status != BackgroundTaskStatus::Running => status,
                 prior_status => TaskStatusFile {
@@ -112,7 +118,9 @@ impl BackgroundTaskManager {
                 .await;
                 finalized += 1;
             }
-            if notify_flag || wake_flag {
+            // Deliver what was saved: the owner may already have suppressed the
+            // wake of a lost receipt.
+            if final_status.notify || final_status.wake {
                 let output_preview = if was_running {
                     error.clone()
                 } else {
@@ -128,21 +136,8 @@ impl BackgroundTaskManager {
                         }
                     }
                 };
-                pending_completions.push(BackgroundTaskCompleted {
-                    task_id: final_status.task_id.clone(),
-                    tool_name: final_status.tool_name.clone(),
-                    display_name: final_status.display_name.clone(),
-                    session_id: final_status.session_id.clone(),
-                    status: final_status.status.clone(),
-                    exit_code: final_status.exit_code,
-                    output_preview,
-                    output_file: self
-                        .output_dir
-                        .join(format!("{}.output", final_status.task_id)),
-                    duration_secs: final_status.duration_secs.unwrap_or(0.0),
-                    notify: notify_flag,
-                    wake: wake_flag,
-                });
+                let output_path = self.output_path_for(&final_status.task_id);
+                pending_completions.push(final_status.completion(output_path, output_preview));
             }
         }
 
@@ -220,6 +215,9 @@ impl BackgroundTaskManager {
             if status.status == BackgroundTaskStatus::Running {
                 continue;
             }
+            // The snapshot predates the receipt loss and can still request a wake.
+            let wake =
+                wake && !(is_hosted_bash(&tool_name, &session_id) && status.outcome_unknown());
             let output_file = self.output_dir.join(format!("{task_id}.output"));
             let output = match tokio::fs::read_to_string(&output_file).await {
                 Ok(output) => output,

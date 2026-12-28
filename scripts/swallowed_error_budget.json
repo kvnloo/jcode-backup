@@ -1,8 +1,8 @@
 {
-  "total": 3996,
+  "total": 4002,
   "totals_by_pattern": {
-    "dot_ok": 1732,
-    "let_underscore": 1303,
+    "dot_ok": 1739,
+    "let_underscore": 1302,
     "unwrap_or_default": 961
   },
   "tracked_files": {
@@ -643,7 +643,7 @@
     },
     "crates/jcode-app-core/src/tool/mod.rs": {
       "dot_ok": 0,
-      "let_underscore": 1,
+      "let_underscore": 0,
       "unwrap_or_default": 2
     },
     "crates/jcode-app-core/src/tool/read.rs": {
@@ -3489,6 +3489,11 @@
     "crates/jcode-app-core/src/tool/remote_exec/worker/share_laptop.rs": {
       "dot_ok": 3,
       "let_underscore": 5,
+      "unwrap_or_default": 0
+    },
+    "crates/jcode-app-core/src/folding.rs": {
+      "dot_ok": 7,
+      "let_underscore": 0,
       "unwrap_or_default": 0
     }
   },

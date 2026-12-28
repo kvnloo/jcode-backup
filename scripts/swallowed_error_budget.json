@@ -1,8 +1,8 @@
 {
-  "total": 3996,
+  "total": 4003,
   "totals_by_pattern": {
     "dot_ok": 1732,
-    "let_underscore": 1303,
+    "let_underscore": 1310,
     "unwrap_or_default": 961
   },
   "tracked_files": {
@@ -3203,7 +3203,7 @@
     },
     "src/cli/acp.rs": {
       "dot_ok": 1,
-      "let_underscore": 3,
+      "let_underscore": 9,
       "unwrap_or_default": 5
     },
     "src/cli/acp/subagents.rs": {
@@ -3489,6 +3489,11 @@
     "crates/jcode-app-core/src/tool/remote_exec/worker/share_laptop.rs": {
       "dot_ok": 3,
       "let_underscore": 5,
+      "unwrap_or_default": 0
+    },
+    "src/cli/acp/poke.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
       "unwrap_or_default": 0
     }
   },

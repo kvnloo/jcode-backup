@@ -1,9 +1,9 @@
 {
-  "total": 3996,
+  "total": 3989,
   "totals_by_pattern": {
-    "dot_ok": 1732,
-    "let_underscore": 1303,
-    "unwrap_or_default": 961
+    "dot_ok": 1731,
+    "let_underscore": 1296,
+    "unwrap_or_default": 962
   },
   "tracked_files": {
     "crates/jcode-app-core/src/agent.rs": {
@@ -212,8 +212,8 @@
       "unwrap_or_default": 0
     },
     "crates/jcode-app-core/src/server/client_lifecycle.rs": {
-      "dot_ok": 1,
-      "let_underscore": 36,
+      "dot_ok": 0,
+      "let_underscore": 29,
       "unwrap_or_default": 0
     },
     "crates/jcode-app-core/src/server/client_lifecycle_logging.rs": {
@@ -389,7 +389,7 @@
     "crates/jcode-app-core/src/server/swarm.rs": {
       "dot_ok": 8,
       "let_underscore": 5,
-      "unwrap_or_default": 9
+      "unwrap_or_default": 10
     },
     "crates/jcode-app-core/src/server/swarm_channels.rs": {
       "dot_ok": 0,

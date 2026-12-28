@@ -342,7 +342,7 @@ fn opencode_db_public_importers_propagate_committed_wal_error_without_saving() {
             }
         }
     }
-    let _home = HomeGuard(std::env::var_os("JCODE_HOME"));
+    let _home = HomeGuard(jcode_env::var_os("JCODE_HOME"));
     crate::env::set_var("JCODE_HOME", dir.path());
     let snapshot = committed_wal_without_shm(&dir);
     let path = db_path().unwrap();
@@ -524,4 +524,21 @@ fn opencode_db_preview_skips_malformed_messages_before_applying_limit() {
         assert!(messages[1].text.contains("hi from assistant"));
     }
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn opencode_db_path_follows_the_environment_overlay() {
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::TempDir::new().unwrap();
+    let data = tempfile::TempDir::new().unwrap();
+    let _data = jcode_env::EnvVarGuard::set("XDG_DATA_HOME", data.path());
+    {
+        let _home = jcode_env::EnvVarGuard::set("JCODE_HOME", home.path());
+        assert!(db_path().unwrap().starts_with(home.path()));
+    }
+    let _home = jcode_env::EnvVarGuard::remove("JCODE_HOME");
+    assert_eq!(
+        db_path().unwrap(),
+        data.path().join("opencode").join(DB_FILE_NAME)
+    );
 }

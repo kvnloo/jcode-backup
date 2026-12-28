@@ -681,8 +681,8 @@ fn cancelled_status_read_still_delivers_detached_completion() -> Result<()> {
                 std::fs::write(&info.output_file, &output)?;
                 let mut events = Bus::global().subscribe();
                 let mut status = Box::pin(manager.status(&info.task_id));
-                // Complete the initial status, output and locked status reread before the write.
-                for _ in 0..3 {
+                // Complete both status reads, output and the locked reread before the write.
+                for _ in 0..4 {
                     let (release, blocked) = std::sync::mpsc::channel();
                     let (entered, started) = tokio::sync::oneshot::channel();
                     let blocker = tokio::task::spawn_blocking(move || {
@@ -980,5 +980,20 @@ fn status_writes_buffer_bytes_and_name_temps_for_cleanup() -> Result<()> {
     BackgroundTaskManager::persist_status_file(&path, &InspectTemporary(tmp.path()))?;
     assert_eq!(std::fs::read_to_string(&path)?, "\"buffered snapshot\"");
     assert_eq!(std::fs::read_dir(tmp.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_task_status_does_not_wait_for_a_suspended_status_writer() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let info = manager
+        .spawn("bash", "suspended-writer", |_| std::future::pending())
+        .await;
+    let guard = manager.progress_updates.lock().await;
+    let status = tokio::time::timeout(Duration::from_secs(5), manager.status(&info.task_id)).await;
+    drop(guard);
+    assert_eq!(status?.unwrap().status, BackgroundTaskStatus::Running);
+    assert!(manager.cancel(&info.task_id).await?);
     Ok(())
 }

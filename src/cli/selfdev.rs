@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use crate::{build, logging, session, startup_profile};
 
-use super::args::Args;
 use super::output;
 use super::provider_init::ProviderChoice;
 
@@ -98,7 +97,28 @@ async fn wait_for_reloading_server() -> bool {
     }
 }
 
-pub(crate) async fn run_self_dev(should_build: bool, mut args: Args) -> Result<()> {
+fn ensure_selfdev_canary(id: &str) {
+    // Most resumes are already canaries. Don't deserialize the entire
+    // transcript before launching the client just to read this flag.
+    if session::Session::load_startup_stub(id).is_ok_and(|s| s.is_canary) {
+        return;
+    }
+    // Never checkpoint a metadata stub. Recheck the full session in case it
+    // changed or the ordinary loader had to recover from a backup.
+    if let Ok(mut session) = session::Session::load(id)
+        && !session.is_canary
+    {
+        session.set_canary("self-dev");
+        let _ = session.save();
+    }
+}
+
+pub async fn run_self_dev(
+    should_build: bool,
+    resume_session: Option<String>,
+    serverless_startup: bool,
+    model: Option<String>,
+) -> Result<()> {
     startup_profile::mark("run_self_dev_enter");
     crate::env::set_var(CLIENT_SELFDEV_ENV, "1");
 
@@ -106,14 +126,9 @@ pub(crate) async fn run_self_dev(should_build: bool, mut args: Args) -> Result<(
     crate::env::set_var("JCODE_REPO_DIR", &repo_dir);
 
     startup_profile::mark("selfdev_session_create");
-    let is_resume = args.resume.is_some();
-    let session_id = if let Some(id) = args.resume.take() {
-        if let Ok(mut session) = session::Session::load(&id)
-            && !session.is_canary
-        {
-            session.set_canary("self-dev");
-            let _ = session.save();
-        }
+    let is_resume = resume_session.is_some();
+    let session_id = if let Some(id) = resume_session {
+        ensure_selfdev_canary(&id);
         id
     } else {
         let mut session =
@@ -169,8 +184,8 @@ pub(crate) async fn run_self_dev(should_build: bool, mut args: Args) -> Result<(
         crate::env::set_var("JCODE_RESUMING", "1");
     }
 
-    let mut server_running = super::dispatch::server_is_running().await;
-    if !server_running && jcode_env::var("JCODE_RESUMING").is_ok() {
+    let mut server_running = !serverless_startup && super::dispatch::server_is_running().await;
+    if !serverless_startup && !server_running && jcode_env::var("JCODE_RESUMING").is_ok() {
         if let Some(state) = crate::server::recent_reload_state(std::time::Duration::from_secs(30))
         {
             match state.phase {
@@ -220,7 +235,7 @@ pub(crate) async fn run_self_dev(should_build: bool, mut args: Args) -> Result<(
         ));
     }
 
-    if !server_running {
+    if !serverless_startup && !server_running {
         super::dispatch::maybe_prompt_server_bootstrap_login(&ProviderChoice::Auto).await?;
         super::dispatch::spawn_server(&ProviderChoice::Auto, None, None).await?;
     }
@@ -234,6 +249,7 @@ pub(crate) async fn run_self_dev(should_build: bool, mut args: Args) -> Result<(
     super::tui_launch::run_tui_client(super::tui_launch::TuiLaunchOptions {
         resume_session: Some(session_id),
         server_spawning: !server_running,
+        initial_model_spec: model.filter(|_| serverless_startup),
         ..Default::default()
     })
     .await

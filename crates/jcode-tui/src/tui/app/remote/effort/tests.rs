@@ -4,7 +4,7 @@ use tokio::io::AsyncBufReadExt;
 async fn choose_effort(app: &mut App, remote: &mut RemoteConnection, effort: &str) {
     app.input = format!("/effort {effort}");
     app.cursor_pos = app.input.len();
-    key_handling::submit_remote_enter_input(app, remote)
+    key_handling::submit_remote_enter_input(app, remote, false)
         .await
         .unwrap();
 }

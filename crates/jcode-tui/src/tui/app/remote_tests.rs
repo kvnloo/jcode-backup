@@ -12,6 +12,8 @@ use crate::tui::info_widget::{MemoryState, StepStatus};
 use anyhow::Result;
 use std::sync::Arc;
 
+#[path = "remote_tests/focus.rs"]
+mod focus;
 #[path = "remote_tests/korean_input.rs"]
 mod korean_input;
 

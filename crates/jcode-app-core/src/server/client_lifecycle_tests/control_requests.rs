@@ -710,6 +710,12 @@ async fn busy_effort_socket_requests_apply_in_wire_order_and_keep_ping_responsiv
         agent.lock().await.provider_handle().reasoning_effort(),
         expected.last().cloned()
     );
+    // An empty untitled session is never saved and waits 30 s for a reconnect.
+    agent
+        .lock()
+        .await
+        .rename_session_title(Some("effort order".into()))
+        .unwrap();
     drop(writer);
     drop(reader);
     tokio::time::timeout(Duration::from_secs(5), server_task)

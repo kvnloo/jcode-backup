@@ -85,7 +85,8 @@ mod tests {
                     if libc::dup2(fd, 9) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    Ok(())
+                    // dup2 keeps CLOEXEC when the file already is descriptor 9.
+                    crate::set_cloexec_raw(9, false)
                 });
             }
             prevent_inherited_cargo_gate(&mut command, Some(expected_gate));
@@ -103,6 +104,14 @@ mod tests {
             return;
         }
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        // Occupy 9 so spawn's exec status pipe cannot land there. The dup2 below
+        // would replace it and spawn would return before the child execs.
+        let reserved = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: F_GETFD takes no pointer argument.
+        if unsafe { libc::fcntl(9, libc::F_GETFD) } < 0 {
+            // SAFETY: dup2 only takes integers, and 9 is unused here.
+            assert_eq!(unsafe { libc::dup2(reserved.as_raw_fd(), 9) }, 9);
+        }
         let gate = tempfile::NamedTempFile::new().unwrap();
         let owner = std::fs::OpenOptions::new()
             .read(true)
@@ -133,7 +142,8 @@ mod tests {
                 if libc::dup2(owner_fd, 9) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
+                // dup2 keeps CLOEXEC when the owner already is descriptor 9.
+                crate::set_cloexec_raw(9, false)
             });
         }
         prevent_inherited_cargo_gate(&mut command, Some(gate.path()));

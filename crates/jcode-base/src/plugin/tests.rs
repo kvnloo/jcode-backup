@@ -66,6 +66,18 @@ fn published_cache_directories_keep_source_bytes_private() {
     );
 }
 
+#[test]
+fn git_commands_see_the_environment_overlay() {
+    let _guard = crate::storage::lock_test_env();
+    let _env = jcode_env::EnvVarGuard::set("JCODE_PLUGIN_GIT_ENV_TEST", "overlay");
+    let value = std::ffi::OsStr::new("overlay");
+    assert!(
+        git_command()
+            .get_envs()
+            .any(|entry| entry == ("JCODE_PLUGIN_GIT_ENV_TEST".as_ref(), Some(value)))
+    );
+}
+
 fn git_fixture_command(root: &Path, args: &[&str]) -> String {
     let output = git_command()
         .args([

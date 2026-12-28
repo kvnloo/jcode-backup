@@ -1,9 +1,9 @@
 {
   "total": 3996,
   "totals_by_pattern": {
-    "dot_ok": 1732,
-    "let_underscore": 1303,
-    "unwrap_or_default": 961
+    "dot_ok": 1735,
+    "let_underscore": 1296,
+    "unwrap_or_default": 965
   },
   "tracked_files": {
     "crates/jcode-app-core/src/agent.rs": {
@@ -212,8 +212,8 @@
       "unwrap_or_default": 0
     },
     "crates/jcode-app-core/src/server/client_lifecycle.rs": {
-      "dot_ok": 1,
-      "let_underscore": 36,
+      "dot_ok": 0,
+      "let_underscore": 29,
       "unwrap_or_default": 0
     },
     "crates/jcode-app-core/src/server/client_lifecycle_logging.rs": {
@@ -3490,6 +3490,16 @@
       "dot_ok": 3,
       "let_underscore": 5,
       "unwrap_or_default": 0
+    },
+    "src/cli/acp/event_mapper.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
+    "src/cli/acp/session_list.rs": {
+      "dot_ok": 4,
+      "let_underscore": 0,
+      "unwrap_or_default": 3
     }
   },
   "version": 1

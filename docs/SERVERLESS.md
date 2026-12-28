@@ -49,7 +49,24 @@ reusable token stays with the HTTP turn, outside the provider, session, worker
 protocol and durable checkpoint. GitHub enforces repository access. The login
 and numeric ID are for commit attribution only.
 
-Only Bash on the private mobile sandbox socket receives temporary Git config.
+On a live computer-backed serverless chat, send a **new message** from the
+linked phone. This requires an updated phone, an updated Jcode process on the
+computer and a gateway advertising both `sandbox.github.v1` and
+`sandbox.github.relay.v1`. The phone sends an authenticated GitHub envelope
+directly to `POST /v1/mobile/github/relay` after the account service accepts
+the local message. The computer forwards only the service's command UUID on
+the initial authorized turn request. Neither the message nor the command
+queue carries GitHub credentials.
+
+The gateway matches the verified account, session and command in memory in
+either arrival order. An unmatched delivery expires after 120 seconds. The
+first sandbox Bash command fixes Git access for the turn. A missing link does
+not retry, delay the turn for a match or fall back to another message. Busy
+queues, slash commands and resume requests do not opt in. If the link was
+missed, send a fresh phone message after the current turn finishes. Check the
+remote ref before repeating a push with an unknown outcome.
+
+Only Bash on the private sandbox socket receives temporary Git config.
 It rewrites GitHub HTTPS and SSH remotes for that process and sends a disposable
 bearer header to the gateway's smart HTTP route. Code in the same account's
 guest can use the grant while active. Receipt, cancellation, lost worker or end
@@ -58,6 +75,24 @@ kept on a warm guest. The route accepts only upload-pack and receive-pack,
 rejects redirects, and caps each request at 32 MiB and each streamed response
 at 1 GiB. This is not a general GitHub API proxy. Mobile disconnect applies to
 future messages.
+
+A ticket alone is insufficient. At issuance the authenticated tenant and scoped
+session must match the original sandbox connection. Before accepting a pack and
+again before adding GitHub authorization, the relay checks the same registered
+command, live turn, original grant deadline and dedicated guest address. Ending
+a command prevents new authorization, not completion of an operation already
+sent. Connecting an owner laptop never forwards the phone's Git configuration.
+Tools on the laptop run as its local user and can use that user's credentials.
+
+**Deployment contract:** use a dedicated public IPv4 per account's active guest.
+The public address verified at SSH admission must also be its egress address
+for the entire lease. The TLS proxy on the gateway host must **replace** client
+`X-Forwarded-For` with a single observed IPv4 and connect via `127.0.0.1` or
+`::1`. Keep this listener private to a trusted host. Do not run behind shared
+NAT, a shared outbound proxy or an ingress that trusts user forwarding headers.
+Missing, ambiguous and unequal source addresses fail closed. Do not silently
+fall back to ticket-only access. The [verification ledger](../verification/hosted/README.md#owner-laptops-and-github)
+records the proof boundaries and repeatable release checks.
 
 The ticket table is local to one gateway generation. Avoid a cutover during
 active Git transfers. If the route changes mid-command, check the remote ref
@@ -79,9 +114,12 @@ An absent or invalid file disables the broker, not normal chats or legacy Git.
 - `GET /v1/mobile/github/config` publishes only the client ID. The phone
   generates state and S256 PKCE materials locally and requests `offline_access`
   in addition to the fixed repository permissions.
-- The HTTPS callback redirects only a bounded state and code or denial to
-  `jcode://github/callback`. Do not enable URL query logging or response caching
-  on this route. The phone matches its pending state, account and visit.
+- The HTTPS callback checks GitHub's optional `iss` against
+  `https://github.com/login/oauth` after one percent decode. It redirects only
+  a bounded state and code or denial to `jcode://github/callback`. Duplicate or
+  mismatched issuers fail with a static retry page, never a deep link. Do not
+  enable URL query logging or response caching on this route. The phone matches
+  its pending state, account and visit.
 - `POST /v1/mobile/github/token` requires the production account bearer.
   The only requests are the client ID with a code and verifier or the client
   ID with a refresh token. The broker sends these to GitHub over HTTPS with
@@ -967,6 +1005,30 @@ one-use receipt would have to travel over the lost stream. Ordinary progress
 polls and lookups for other turns do not suppress handoff. A disconnect after
 the gateway has already yielded can still leave an unclaimed receipt until
 expiry.
+
+## Why a hosted turn stopped
+
+A **cause** explains what failed. A **receipt** tells you whether an action
+might already have run. For example, a video preview can fail after a file
+was written. Jcode won't send the prompt again automatically because that
+could repeat the write. Check the file and ask Jcode to continue from the
+last completed step. An **unknown outcome** is different: verify the effects
+in the original workspace before asking for anything that might repeat them.
+Only an explicit **not sent** notice confirms the request never started.
+
+For Codex frame previews, an unavailable decoder for a tool result or an old
+clip no longer stops the chat. Both the model and the user get an omission
+notice. A new direct attachment still requires a successful preview. Video
+decoding happens on the submitting computer, not the gateway. That computer
+needs FFmpeg 6 or newer with both ffprobe and ffmpeg on PATH and fd support.
+
+The local daemon's debug session row can include `last_turn_failure` on an
+idle, unchanged conversation for up to 30 minutes. Look at `category` (for
+example `not_replayable`), `hosted_cause` (for example `{"video":"decode"}`),
+`http_status` (the outer gateway status) and `age_secs` separately. Only
+recognized messages get a cause. A status alone never establishes whether
+work ran. Neither this record nor the phone notice copies arbitrary error
+text or authorizes a resend.
 
 ## Continuing locally after a terminal failure
 

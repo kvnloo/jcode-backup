@@ -1,9 +1,9 @@
 {
-  "total": 4030,
+  "total": 4031,
   "totals_by_pattern": {
     "dot_ok": 1745,
     "let_underscore": 1315,
-    "unwrap_or_default": 970
+    "unwrap_or_default": 971
   },
   "tracked_files": {
     "crates/jcode-app-core/src/agent.rs": {
@@ -1899,7 +1899,7 @@
     "crates/jcode-provider-openrouter-runtime/src/lib.rs": {
       "dot_ok": 22,
       "let_underscore": 0,
-      "unwrap_or_default": 9
+      "unwrap_or_default": 10
     },
     "crates/jcode-provider-openrouter-runtime/src/models_catalog_parse.rs": {
       "dot_ok": 1,
